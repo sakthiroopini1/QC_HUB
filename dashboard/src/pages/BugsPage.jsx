@@ -10,7 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
-import { getSignedScreenshotUrl, supabase } from '../lib/supabase';
+import { getSignedScreenshotUrl, getSignedScreenshotUrls, supabase } from '../lib/supabase';
 import {
   formatAgeFromIso,
   formatShortDate,
@@ -25,7 +25,12 @@ import Pagination from '../components/Pagination';
 
 const ALL_STATUSES = ['Open', 'In Progress', 'Ready for Retest', 'Verified / Closed'];
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
-const ALLOWED_MIME = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const MIME_TO_EXT = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+};
+const ALLOWED_MIME = new Set(Object.keys(MIME_TO_EXT));
 
 export default function BugsPage() {
   const { profile, role } = useAuth();
@@ -87,8 +92,10 @@ export default function BugsPage() {
       if (statusFilter !== 'all') query = query.eq('status', statusFilter);
       if (severityFilter !== 'all') query = query.eq('severity', severityFilter);
       if (debouncedSearch.trim()) {
-        const term = debouncedSearch.trim();
-        query = query.or(`bug_key.ilike.%${term}%,title.ilike.%${term}%`);
+        const term = debouncedSearch.trim().replace(/[,()*%\\]/g, '').trim();
+        if (term) {
+          query = query.or(`bug_key.ilike.%${term}%,title.ilike.%${term}%`);
+        }
       }
 
       const { data, count, error: qErr } = await query;
@@ -156,13 +163,8 @@ export default function BugsPage() {
 
         const paths = Array.isArray(detail?.screenshot_paths) ? detail.screenshot_paths : [];
         if (paths.length > 0) {
-          const entries = await Promise.all(
-            paths.map(async (p) => {
-              const url = await getSignedScreenshotUrl(p, 180);
-              return url ? { path: p, url } : null;
-            })
-          );
-          if (active) setSignedImages(entries.filter(Boolean));
+          const entries = await getSignedScreenshotUrls(paths, 180);
+          if (active) setSignedImages(entries);
         } else {
           setSignedImages([]);
         }
@@ -210,11 +212,15 @@ export default function BugsPage() {
 
     setUploadingShot(true);
     try {
-      const ext = file.name.split('.').pop()?.toLowerCase() || 'png';
-      const objectPath = `${bugDetail.project_id}/bugs/${bugDetail.bug_key.toLowerCase()}-${Date.now()}.${ext}`;
+      const ext = MIME_TO_EXT[file.type];
+      const randomId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      const objectPath = `${bugDetail.project_id}/bugs/${randomId}.${ext}`;
       const { error: upErr } = await supabase.storage
         .from('qc-screenshots')
-        .upload(objectPath, file, { contentType: file.type, upsert: true });
+        .upload(objectPath, file, { contentType: file.type, upsert: false });
       if (upErr) throw upErr;
 
       const nextPaths = [...(Array.isArray(bugDetail.screenshot_paths) ? bugDetail.screenshot_paths : []), objectPath];
@@ -270,7 +276,7 @@ export default function BugsPage() {
         const { error: storageErr } = await supabase.storage
           .from('qc-screenshots')
           .remove([pathToRemove]);
-        if (storageErr) {
+        if (storageErr && import.meta.env.DEV) {
           console.warn('Storage delete warning:', storageErr.message);
         }
       }

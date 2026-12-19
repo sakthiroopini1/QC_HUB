@@ -170,8 +170,8 @@ export default function DailyLogsPage() {
         0,
         Number.parseInt(editDraft.spec_files_generated_count, 10) || 0
       ),
-      blockers: editDraft.blockers.trim() || null,
-      next_day_plan: editDraft.next_day_plan.trim() || null,
+      blockers: (editDraft.blockers || '').trim(),
+      next_day_plan: (editDraft.next_day_plan || '').trim(),
     };
 
     try {

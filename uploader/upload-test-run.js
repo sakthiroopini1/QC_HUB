@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { classifyFailure, normalizeStatus } = require('./classify-failure');
@@ -41,6 +42,17 @@ Options:
 `);
 }
 
+function sanitizeErrorForStorage(raw) {
+  if (!raw) return '';
+  return sanitizeLog(stripAnsi(String(raw)))
+    .replace(/[A-Za-z]:\\Users\\[^\\\s"')]+/gi, '<LOCAL_USER>')
+    .replace(/\/Users\/[^/\s"')]+/g, '<LOCAL_USER>')
+    .replace(/\/home\/[^/\s"')]+/g, '<LOCAL_USER>')
+    .replace(/file:\/\/\/[A-Za-z]:\/[^\s"')]+/gi, '<LOCAL_FILE>')
+    .trim()
+    .slice(0, 4000);
+}
+
 function collectPlaywrightTests(suites, parentTitles = [], out = []) {
   if (!Array.isArray(suites)) return out;
   for (const suite of suites) {
@@ -57,6 +69,11 @@ function collectPlaywrightTests(suites, parentTitles = [], out = []) {
           const lastResult = results[results.length - 1] || {};
           const rawStatus = lastResult.status || test.status || (spec.ok ? 'passed' : 'failed');
           const status = normalizeStatus(rawStatus) || (spec.ok ? 'passed' : 'failed');
+          const hasInRunRetry =
+            String(test.status || '').toLowerCase() === 'flaky' ||
+            (results.length > 1 &&
+              results.some((r) => normalizeStatus(r?.status) === 'failed') &&
+              status === 'passed');
           const durationMs = results.reduce((sum, r) => sum + (Number(r.duration) || 0), 0);
           const annotations = [
             ...(Array.isArray(test.annotations) ? test.annotations : []),
@@ -87,8 +104,9 @@ function collectPlaywrightTests(suites, parentTitles = [], out = []) {
             tags,
             annotations,
             rawStatus: status,
+            hasInRunRetry,
             durationMs: Math.round(durationMs),
-            errorMessage: String(errorMessage).slice(0, 4000),
+            errorMessage: sanitizeErrorForStorage(errorMessage),
             screenshotLocalPath: imgAttachment?.path || null,
           });
         }
@@ -225,7 +243,8 @@ async function main() {
     throw new Error(`Results file not found: ${resultsPath}`);
   }
 
-  const rawJson = JSON.parse(fs.readFileSync(resultsPath, 'utf8'));
+  const rawJsonText = fs.readFileSync(resultsPath, 'utf8');
+  const rawJson = JSON.parse(rawJsonText);
   const parsedTests = collectPlaywrightTests(rawJson.suites || []);
   const specMetaIndex = loadProjectSpecMetadata(projectDir);
   const isDryRun = Boolean(cliArgs['dry-run']);
@@ -252,6 +271,39 @@ async function main() {
     project = ctx.project;
     moduleMap = ctx.moduleMap;
     release = ctx.release;
+  }
+
+  // Compute deterministic SHA-256 idempotency_key from results.json + run metadata
+  const resultsContentHash = crypto.createHash('sha256').update(rawJsonText).digest('hex');
+  const idempotencyKey = project
+    ? crypto
+        .createHash('sha256')
+        .update(
+          JSON.stringify({
+            projectId: project.id,
+            environment: runtimeMeta.environment,
+            releaseName: runtimeMeta.releaseName,
+            buildVersion: runtimeMeta.buildVersion,
+            resultsContentHash,
+          })
+        )
+        .digest('hex')
+    : null;
+
+  // Early idempotency check before uploading screenshots to avoid orphaned files on replay
+  if (!isDryRun && project && idempotencyKey) {
+    const { data: existingRun, error: idemErr } = await supabase
+      .from('test_runs')
+      .select('id')
+      .eq('project_id', project.id)
+      .eq('idempotency_key', idempotencyKey)
+      .maybeSingle();
+    if (!idemErr && existingRun?.id) {
+      console.log(
+        `Run already ingested (idempotent replay): ${existingRun.id}. Skipping duplicate upload and bug updates.`
+      );
+      return;
+    }
   }
 
   // Fetch previous run results & existing bugs for tc_id matching
@@ -459,7 +511,8 @@ async function main() {
     else if (cls.status === 'skipped') skipped += 1;
     else if (cls.status === 'blocked') blocked += 1;
 
-    if (cls.isFlaky) flaky += 1;
+    const isFlaky = Boolean(cls.isFlaky || t.hasInRunRetry);
+    if (isFlaky) flaky += 1;
     if (cls.status === 'failed') {
       if (matchingOpenBugs.length > 0 || cls.failureClassification === 'Existing Known Issue') {
         existingIssuesCount += 1;
@@ -542,21 +595,20 @@ async function main() {
             : cls.failureClassification || 'New Bug'
           : null,
       is_regression: cls.isRegression,
-      is_flaky: cls.isFlaky,
+      is_flaky: isFlaky,
       duration_ms: t.durationMs,
       expected_result: expectedResult,
       actual_result: friendly.actualResult,
-      error_message: cls.status === 'passed' ? '' : stripAnsi(t.errorMessage || '').trim() || friendly.actualResult,
+      error_message: cls.status === 'passed' ? '' : sanitizeErrorForStorage(t.errorMessage || '') || friendly.actualResult,
       screenshot_path: screenshotPath,
       annotations: t.annotations,
       _friendly: friendly,
     };
   });
 
-  // 5. Insert test_runs row (with retested_passed_count stored in both column & review_summary fallback)
+  // 5. Build atomic ingestion payloads (test_runs + test_results + bug sync)
   const statsDuration = Number(rawJson?.stats?.duration);
-  const runInsertBase = {
-    project_id: project.id,
+  const runPayload = {
     release_id: release.id,
     environment: runtimeMeta.environment,
     staging_url: runtimeMeta.stagingUrl,
@@ -574,66 +626,14 @@ async function main() {
     new_bugs_count: newBugsCount,
     existing_issues_count: existingIssuesCount,
     annotated_bugs_count: annotatedBugsCount,
+    retested_passed_count: retestedPassedCount,
     review_summary: { retested_passed_count: retestedPassedCount },
     duration_ms: Number.isFinite(statsDuration) ? Math.round(statsDuration) : totalDurationMs,
-    executed_by: executedBy,
   };
 
-  let { data: runRow, error: runErr } = await supabase
-    .from('test_runs')
-    .insert({ ...runInsertBase, retested_passed_count: retestedPassedCount })
-    .select('id')
-    .single();
+  const resultsPayload = classifiedRows.map(({ _friendly, project_id: _pid, ...r }) => r);
 
-  if (runErr && /retested_passed_count|column|schema cache/i.test(runErr.message)) {
-    const fallback = await supabase
-      .from('test_runs')
-      .insert(runInsertBase)
-      .select('id')
-      .single();
-    runRow = fallback.data;
-    runErr = fallback.error;
-  }
-
-  if (runErr) throw new Error(`Failed to insert test_run: ${runErr.message}`);
-
-  // 6. Batch insert test_results
-  const resultsPayload = classifiedRows.map(({ _friendly, ...r }) => ({ ...r, run_id: runRow.id }));
-  for (const batch of chunkArray(resultsPayload, 200)) {
-    const { error } = await supabase.from('test_results').insert(batch);
-    if (error) throw new Error(`Failed to insert test_results batch: ${error.message}`);
-  }
-
-  // 7. Sync bugs table using tc_id rules:
-  // 7a. Auto-close linked open bugs for Previously Failed -> Now Passed tests
-  const nowIso = new Date().toISOString();
-  let closedBugsCount = 0;
-  for (const { bug } of bugsToCloseMap.values()) {
-    const { error } = await supabase
-      .from('bugs')
-      .update({
-        status: 'Verified / Closed',
-        closed_at: nowIso,
-        verified_by: executedBy,
-        updated_at: nowIso,
-      })
-      .eq('id', bug.id);
-    if (error) throw new Error(`Failed to auto-close bug ${bug.bug_key}: ${error.message}`);
-    closedBugsCount += 1;
-  }
-
-  // 7b. Increment run_count & update last_seen_at for existing open bugs still failing
-  let incrementedBugsCount = 0;
-  for (const { bug } of bugsToIncrementMap.values()) {
-    const updatePayload = hasRunCountCol
-      ? { run_count: (Number(bug.run_count) || 1) + 1, last_seen_at: nowIso, updated_at: nowIso }
-      : { last_seen_at: nowIso, updated_at: nowIso };
-    const { error } = await supabase.from('bugs').update(updatePayload).eq('id', bug.id);
-    if (error) throw new Error(`Failed to increment bug ${bug.bug_key}: ${error.message}`);
-    incrementedBugsCount += 1;
-  }
-
-  // 7c. Auto-create plain-English bug entries for brand-new failures (no matching open bug for tc_id)
+  // Build brand-new failure bug payloads (race-safe deduplication enforced by ingest_test_run RPC)
   const newBugPayloads = [];
   const seenNewTcKeys = new Set();
   for (const row of classifiedRows) {
@@ -651,15 +651,22 @@ async function main() {
     const friendly = row._friendly;
     const bugPriority = normalizePriority(row.priority || (row.is_regression ? 'High' : 'Medium'));
 
-    const payload = {
-      project_id: project.id,
+    newBugPayloads.push({
       module_id: row.module_id,
       release_found_id: release.id,
       test_case_id: row.test_case_id,
       bug_key: bugKey,
+      tc_id: row.test_code,
       category: row.test_type || 'Functional',
+      test_type: row.test_type || 'Functional',
+      priority: bugPriority,
       severity: bugPriority,
       title: row.scenario || cleanTestTitleToExpected(row.title).replace(/\.$/, ''),
+      scenario: row.scenario || cleanTestTitleToExpected(row.title).replace(/\.$/, ''),
+      preconditions: row.preconditions || '',
+      test_steps: row.test_steps || '',
+      expected_result: row.expected_result || friendly.whatIsExpected,
+      actual_result: row.actual_result || friendly.actualResult,
       description: formatPlainEnglishBugDescription({
         whatHappened: friendly.whatHappened,
         expected: row.expected_result || friendly.whatIsExpected,
@@ -670,36 +677,43 @@ async function main() {
       staging_url: runtimeMeta.stagingUrl,
       git_branch: runtimeMeta.gitBranch,
       build_version: runtimeMeta.buildVersion,
-      status: 'Open',
       source: 'test_run_auto',
       screenshot_paths: row.screenshot_path ? [row.screenshot_path] : [],
-      reported_by: executedBy,
-      first_seen_at: nowIso,
-      last_seen_at: nowIso,
-    };
-    if (hasTcIdCol) {
-      payload.tc_id = row.test_code;
-      payload.test_type = row.test_type || 'Functional';
-      payload.priority = bugPriority;
-      payload.scenario = row.scenario || cleanTestTitleToExpected(row.title).replace(/\.$/, '');
-      payload.preconditions = row.preconditions || '';
-      payload.test_steps = row.test_steps || '';
-      payload.expected_result = row.expected_result || friendly.whatIsExpected;
-      payload.actual_result = row.actual_result || friendly.actualResult;
-    }
-    if (hasRunCountCol) payload.run_count = 1;
-    newBugPayloads.push(payload);
+    });
   }
 
-  for (const batch of chunkArray(newBugPayloads, 100)) {
-    const { error } = await supabase
-      .from('bugs')
-      .upsert(batch, { onConflict: 'project_id,bug_key' });
-    if (error) throw new Error(`Failed to insert brand-new failure bugs: ${error.message}`);
+  // 6. Execute atomic, idempotent ingestion via public.ingest_test_run RPC
+  const { data: rpcResult, error: rpcErr } = await supabase.rpc('ingest_test_run', {
+    p_project_id: project.id,
+    p_idempotency_key: idempotencyKey,
+    p_run: runPayload,
+    p_results: resultsPayload,
+    p_new_bugs: newBugPayloads,
+    p_close_bug_ids: Array.from(bugsToCloseMap.keys()),
+    p_increment_bug_ids: Array.from(bugsToIncrementMap.keys()),
+    p_executed_by: executedBy,
+  });
+
+  if (rpcErr) {
+    throw new Error(`Failed to ingest test run via RPC: ${rpcErr.message}`);
   }
+
+  if (rpcResult?.deduplicated) {
+    console.log(
+      `Run already ingested (idempotent replay): ${rpcResult.run_id}. No duplicate rows or bug increments created.`
+    );
+    return;
+  }
+
+  const closedBugsCount = Number(rpcResult?.closed_bugs ?? 0);
+  const incrementedBugsCount = Number(rpcResult?.incremented_bugs ?? 0);
+  const upsertedNewBugs = Number(rpcResult?.upserted_new_bugs ?? newBugPayloads.length);
+  const failedShotsNote = uploadedScreenshots.failedCount
+    ? `, ${uploadedScreenshots.failedCount} screenshot upload(s) failed`
+    : '';
 
   console.log(
-    `Uploaded run ${runRow.id}: ${parsedTests.length} tests (${passed} passed, ${failed} failed, ${skipped} skipped, ${blocked} blocked, ${retestedPassedCount} Re-tested & Passed, ${closedBugsCount} bugs auto-closed, ${incrementedBugsCount} existing bugs incremented, ${newBugPayloads.length} new bugs created, ${uploadedScreenshots.size} screenshots uploaded, ${screenshotsSkippedForExisting} screenshots skipped).`
+    `Uploaded run ${rpcResult.run_id}: ${parsedTests.length} tests (${passed} passed, ${failed} failed, ${skipped} skipped, ${blocked} blocked, ${flaky} flaky, ${retestedPassedCount} Re-tested & Passed, ${closedBugsCount} bugs auto-closed, ${incrementedBugsCount} existing bugs incremented, ${upsertedNewBugs} new bugs upserted, ${uploadedScreenshots.size} screenshots uploaded, ${screenshotsSkippedForExisting} screenshots skipped${failedShotsNote}).`
   );
 }
 

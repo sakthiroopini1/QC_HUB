@@ -15,7 +15,7 @@ Usage: npm run daily:log -- [options]
 
 Options:
   --project-dir=<path>      Target workspace containing qc-project.json (default: cwd)
-  --date=<YYYY-MM-DD>       Log date (default: today UTC)
+  --date=<YYYY-MM-DD>       Log date (default: today IST / Asia/Kolkata)
   --summary=<text>          Executive summary of the day
   --new-tests=<int>         Count of new test cases/specs added
   --bugs-logged=<int>       Count of bugs logged
@@ -51,6 +51,15 @@ function parseOffChatTasks(raw) {
     .map((description) => ({ description, addedAt: new Date().toISOString() }));
 }
 
+function getTodayIstDate() {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+}
+
 async function main() {
   const cliArgs = parseCliArgs();
   if (cliArgs.help) {
@@ -59,7 +68,7 @@ async function main() {
   }
 
   const { projectConfig, runtimeMeta } = resolveRuntimeContext(cliArgs);
-  const logDate = cliArgs.date || new Date().toISOString().slice(0, 10);
+  const logDate = cliArgs.date || getTodayIstDate();
   const offChatTasks = parseOffChatTasks(cliArgs['off-chat']);
 
   const payloadPreview = {

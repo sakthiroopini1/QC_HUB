@@ -301,7 +301,7 @@ async function main() {
   }
 
   console.log(
-    `Uploaded audit ${auditRun.id} for ${project.name}: ${pages.length} screens (Median Load ${median(loads)}ms, Avg UX ${avgUxScore}%, ${uploadedScreenshots.size} screenshots).`
+    `Uploaded audit ${auditRun.id} for ${project.name}: ${pages.length} screens (Median Load ${median(loads)}ms, Avg UX ${avgUxScore}%, ${uploadedScreenshots.size} screenshots uploaded${uploadedScreenshots.failedCount ? `, ${uploadedScreenshots.failedCount} failed` : ''}).`
   );
 }
 

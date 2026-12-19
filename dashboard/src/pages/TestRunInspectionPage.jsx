@@ -319,7 +319,7 @@ export default function TestRunInspectionPage() {
       refetch();
     } catch (err) {
       if (/review_summary/i.test(err?.message || '')) {
-        console.error('[QC Hub Review Summary Column Missing]', err);
+        if (import.meta.env.DEV) console.error('[QC Hub Review Summary Column Missing]', err);
         setSaveReviewError(
           "Review notes aren't ready in the system yet. Please ask your admin to finish setup."
         );

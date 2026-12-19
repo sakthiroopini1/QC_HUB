@@ -124,6 +124,25 @@ async function handleAddDraft(supabase, ownerId, cliArgs) {
     projectId = proj.id;
   }
 
+  const notes = cliArgs.notes ? String(cliArgs.notes).trim() : '';
+  const { data: rpcTask, error: rpcErr } = await supabase.rpc('promote_task_draft', {
+    p_draft_id: draft.id,
+    p_title: title,
+    p_project_id: projectId,
+    p_priority: priority,
+    p_notes: notes,
+  });
+
+  if (!rpcErr && rpcTask) {
+    console.log(`Added to Active QC Tasks: "${rpcTask.title}" [${rpcTask.priority}] (${rpcTask.id})`);
+    return;
+  }
+
+  // Fallback only when service_role client lacks auth.uid() for the authenticated RPC
+  if (rpcErr && !(rpcErr.code === '42501' && /Please sign in again/i.test(rpcErr.message || ''))) {
+    throw new Error(`Failed to promote draft via RPC: ${rpcErr.message}`);
+  }
+
   const { data: task, error: insErr } = await supabase
     .from('qc_tasks')
     .insert({
@@ -131,7 +150,7 @@ async function handleAddDraft(supabase, ownerId, cliArgs) {
       project_id: projectId,
       source_draft_id: draft.id,
       title,
-      notes: cliArgs.notes ? String(cliArgs.notes).trim() : '',
+      notes,
       source_space_name: draft.source_space_name || '',
       source_url: draft.source_url || '',
       sender_name: draft.sender_name || '',
@@ -181,6 +200,23 @@ async function handleDoneTask(supabase, ownerId, cliArgs) {
   const openTasks = await fetchOpenTasks(supabase, ownerId);
   const task = resolveByIdOrIndex(openTasks, cliArgs.done, 'Task');
   const logDate = cliArgs.date || getTodayIstDate();
+
+  const { data: rpcTask, error: rpcErr } = await supabase.rpc('complete_qc_task', {
+    p_task_id: task.id,
+    p_log_date: logDate,
+  });
+
+  if (!rpcErr && rpcTask) {
+    console.log(
+      `Marked "${rpcTask.title}" as Done and logged it to Daily Log (${rpcTask.logged_to_daily_log_date || logDate}).`
+    );
+    return;
+  }
+
+  // Fallback only when service_role client lacks auth.uid() for the authenticated RPC
+  if (rpcErr && !(rpcErr.code === '42501' && /Please sign in again/i.test(rpcErr.message || ''))) {
+    throw new Error(`Failed to complete task via RPC: ${rpcErr.message}`);
+  }
 
   // If already logged previously (e.g., reopened and re-completed), preserve original log entry untouched
   if (task.logged_to_daily_log_id) {

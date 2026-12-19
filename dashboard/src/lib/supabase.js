@@ -30,3 +30,19 @@ export async function getSignedScreenshotUrl(objectPath, expiresInSeconds = 120)
   if (error) return null;
   return data?.signedUrl || null;
 }
+
+/**
+ * Generates short-lived signed URLs for multiple private qc-screenshots paths in a single batch call.
+ */
+export async function getSignedScreenshotUrls(objectPaths, expiresInSeconds = 180) {
+  if (!supabase || !Array.isArray(objectPaths) || objectPaths.length === 0) return [];
+  const cleanPaths = objectPaths.filter((p) => typeof p === 'string' && p.length > 0);
+  if (cleanPaths.length === 0) return [];
+  const { data, error } = await supabase.storage
+    .from('qc-screenshots')
+    .createSignedUrls(cleanPaths, expiresInSeconds);
+  if (error || !Array.isArray(data)) return [];
+  return data
+    .filter((item) => item?.signedUrl && item?.path)
+    .map((item) => ({ path: item.path, url: item.signedUrl }));
+}

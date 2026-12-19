@@ -78,7 +78,7 @@ export function getFriendlyErrorMessage(
   err,
   fallback = 'Something went wrong. Please try again.'
 ) {
-  if (err) {
+  if (err && import.meta.env.DEV) {
     console.error('[QC Hub Error]', err);
   }
   const rawMessage =

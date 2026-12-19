@@ -57,7 +57,7 @@ export default function OverviewPage() {
           .select(
             'id, project_id, total_tests, passed, failed, skipped, blocked, new_bugs_count, existing_issues_count, executed_at'
           )
-          .order('executed_at', { ascending: true })
+          .order('executed_at', { ascending: false })
           .limit(300)
       );
       if (cutoffIso) runsQ = runsQ.gte('executed_at', cutoffIso);
@@ -98,9 +98,21 @@ export default function OverviewPage() {
             .order('first_seen_at', { ascending: false })
             .limit(500)
         ),
-        applyProject(supabase.from('v_bug_intelligence').select('*')),
-        applyProject(supabase.from('v_weekly_velocity').select('*').limit(50)),
-        supabase.from('v_qc_engineer_contribution').select('*'),
+        applyProject(
+          supabase
+            .from('v_bug_intelligence')
+            .select('project_id, open_total, open_critical, avg_open_age_days, avg_retest_wait_hours')
+        ),
+        applyProject(
+          supabase
+            .from('v_weekly_velocity')
+            .select('project_id, week_start, iso_week_label, new_coverage_added, defects_opened, defects_resolved')
+            .order('week_start', { ascending: false })
+            .limit(50)
+        ),
+        supabase
+          .from('v_qc_engineer_contribution')
+          .select('user_id, full_name, email, tests_executed, bugs_identified, bugs_verified, pass_rate_pct'),
         applyProject(
           supabase
             .from('audit_runs')
@@ -109,6 +121,20 @@ export default function OverviewPage() {
             .limit(20)
         ),
       ]);
+
+      const firstQueryError = [
+        projectsRes,
+        runsRes,
+        casesRes,
+        screensRes,
+        releasesRes,
+        bugsRes,
+        bugIntelRes,
+        velocityRes,
+        contribRes,
+        auditRunsRes,
+      ].find((res) => res?.error)?.error;
+      if (firstQueryError) throw firstQueryError;
 
       // Pick the latest audit_run per project so All Projects shows screens from every audited product
       const latestAuditByProject = new Map();
@@ -122,24 +148,25 @@ export default function OverviewPage() {
 
       let auditScreens = [];
       if (latestAuditIds.length > 0) {
-        const { data: scData } = await supabase
+        const { data: scData, error: scErr } = await supabase
           .from('audit_screen_results')
           .select('id, audit_run_id, project_id, screen_code, screen_name, ux_score_pct, ttfb_ms, effective_full_load_ms, horizontal_overflow, small_targets_count, defects')
           .in('audit_run_id', latestAuditIds)
           .order('ux_score_pct', { ascending: true })
           .limit(200);
+        if (scErr) throw scErr;
         auditScreens = scData || [];
       }
 
       return {
         projects: projectsRes.data || [],
-        runs: runsRes.data || [],
+        runs: [...(runsRes.data || [])].reverse(),
         cases: casesRes.data || [],
         screens: screensRes.data || [],
         releases: releasesRes.data || [],
         bugs: bugsRes.data || [],
         bugIntel: bugIntelRes.data || [],
-        velocity: velocityRes.data || [],
+        velocity: [...(velocityRes.data || [])].reverse(),
         contributors: contribRes.data || [],
         latestAudits,
         auditScreens,

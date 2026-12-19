@@ -244,25 +244,39 @@ async function uploadScreenshotsBounded(supabase, projectId, items, concurrency 
   }
 
   let cursor = 0;
+  let failedCount = 0;
   async function worker() {
     while (cursor < unique.length) {
       const idx = cursor;
       cursor += 1;
       const item = unique[idx];
       const objectPath = `${projectId}/${item.storageSubPath.replace(/^\/+/, '')}`;
-      const buffer = fs.readFileSync(item.localPath);
-      const { error } = await supabase.storage.from('qc-screenshots').upload(objectPath, buffer, {
-        contentType: item.mimeType,
-        upsert: true,
-      });
-      if (!error) {
-        uploaded.set(item.localPath, objectPath);
+      try {
+        const buffer = fs.readFileSync(item.localPath);
+        const { error } = await supabase.storage.from('qc-screenshots').upload(objectPath, buffer, {
+          contentType: item.mimeType,
+          upsert: true,
+        });
+        if (error) {
+          failedCount += 1;
+          console.warn(
+            sanitizeLog(`Warning: Failed to upload screenshot (${path.basename(item.localPath)}): ${error.message}`)
+          );
+        } else {
+          uploaded.set(item.localPath, objectPath);
+        }
+      } catch (err) {
+        failedCount += 1;
+        console.warn(
+          sanitizeLog(`Warning: Failed to read/upload screenshot (${path.basename(item.localPath)}): ${err?.message || err}`)
+        );
       }
     }
   }
 
   const workers = Array.from({ length: Math.min(concurrency, unique.length) }, () => worker());
   await Promise.all(workers);
+  uploaded.failedCount = failedCount;
   return uploaded;
 }
 

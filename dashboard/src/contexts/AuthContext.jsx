@@ -23,10 +23,16 @@ export function AuthProvider({ children }) {
 
     if (error || !data || !data.is_active) {
       setProfile(null);
-      if (error) console.error('[QC Hub Auth Profile Error]', error);
+      setSession(null);
+      if (error && import.meta.env.DEV) console.error('[QC Hub Auth Profile Error]', error);
       setAuthError(
         "Your account isn't active yet. Please ask your QC Admin to grant you access."
       );
+      try {
+        await supabase.auth.signOut();
+      } catch {
+        // Ignore sign-out errors if session is already invalid
+      }
       return;
     }
     setAuthError(null);
