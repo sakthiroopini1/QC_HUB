@@ -4,9 +4,11 @@ import { Eye } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { formatDurationMs, formatShortDate } from '../lib/security';
 import { useDedupedQuery } from '../hooks/useSupabaseQuery';
+import { useDelayedLoading } from '../hooks/useDelayedLoading';
 import CustomSelect from '../components/CustomSelect';
 import Pagination from '../components/Pagination';
 import { ClassificationBadge } from '../components/StatusBadges';
+import TableSkeleton from '../components/TableSkeleton';
 
 export default function TestRunsPage() {
   const [projectFilter, setProjectFilter] = useState('all');
@@ -63,6 +65,7 @@ export default function TestRunsPage() {
 
   const rows = runsResp?.rows || [];
   const totalCount = runsResp?.total || 0;
+  const showLoading = useDelayedLoading(loading);
 
   const branches = useMemo(() => {
     const set = new Set(rows.map((r) => r.git_branch).filter(Boolean));
@@ -165,10 +168,10 @@ export default function TestRunsPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-outline text-sm">
-              {loading ? (
+              {showLoading || (loading && rows.length === 0) ? (
                 <tr>
-                  <td colSpan={7} className="py-10 text-center text-muted">
-                    Loading test runs…
+                  <td colSpan={7} className="p-4">
+                    <TableSkeleton rows={5} label="Loading test runs…" />
                   </td>
                 </tr>
               ) : rows.length === 0 ? (

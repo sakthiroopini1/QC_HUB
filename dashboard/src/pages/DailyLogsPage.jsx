@@ -12,8 +12,10 @@ import { useAuth } from '../contexts/AuthContext';
 import { supabase } from '../lib/supabase';
 import { useDebounce } from '../lib/security';
 import { useDedupedQuery, getFriendlyErrorMessage } from '../hooks/useSupabaseQuery';
+import { useDelayedLoading } from '../hooks/useDelayedLoading';
 import CustomSelect from '../components/CustomSelect';
 import Pagination from '../components/Pagination';
+import TableSkeleton from '../components/TableSkeleton';
 
 export default function DailyLogsPage() {
   const { profile, role } = useAuth();
@@ -84,6 +86,7 @@ export default function DailyLogsPage() {
     },
     []
   );
+  const showLoading = useDelayedLoading(loading);
 
   // Expand only the most recent entry once on initial load so every entry (including the first) can be collapsed freely
   useEffect(() => {
@@ -343,9 +346,9 @@ export default function DailyLogsPage() {
 
       {/* Daily Log Cards */}
       <section className="flex flex-col gap-4">
-        {loading ? (
-          <div className="bg-surface-container border border-outline rounded-2xl p-8 text-center text-sm text-muted">
-            Loading daily work logs…
+        {showLoading || (loading && filteredLogs.length === 0) ? (
+          <div className="bg-surface-container border border-outline rounded-2xl p-4">
+            <TableSkeleton rows={4} label="Loading daily work logs…" />
           </div>
         ) : filteredLogs.length === 0 ? (
           <div className="bg-surface-container border border-outline rounded-2xl p-8 text-center text-sm text-muted">

@@ -29,8 +29,10 @@ import {
   useDebounce,
 } from '../lib/security';
 import { getFriendlyErrorMessage, useDedupedQuery } from '../hooks/useSupabaseQuery';
+import { useDelayedLoading } from '../hooks/useDelayedLoading';
 import CustomSelect from '../components/CustomSelect';
 import Pagination from '../components/Pagination';
+import TableSkeleton from '../components/TableSkeleton';
 
 const PRIORITY_OPTIONS = [
   { value: 'Critical', label: 'Critical' },
@@ -216,6 +218,9 @@ export default function TasksDraftsPage() {
     [],
     canManage
   );
+
+  const showDraftsLoading = useDelayedLoading(draftsLoading);
+  const showTasksLoading = useDelayedLoading(tasksLoading);
 
   const projectMap = useMemo(() => {
     const map = new Map();
@@ -855,8 +860,8 @@ export default function TasksDraftsPage() {
           </div>
         </div>
 
-        {draftsLoading ? (
-          <div className="py-8 text-center text-sm text-muted">Loading pending drafts…</div>
+        {showDraftsLoading || (draftsLoading && pendingDrafts.length === 0) ? (
+          <TableSkeleton rows={3} label="Loading pending drafts…" />
         ) : pendingDrafts.length === 0 ? (
           <div className="rounded-xl bg-surface border border-dashed border-outline-strong px-5 py-6 text-center">
             <p className="text-sm font-medium text-on-surface">All caught up — no pending drafts.</p>
@@ -1132,8 +1137,8 @@ export default function TasksDraftsPage() {
           </div>
         </div>
 
-        {tasksLoading ? (
-          <div className="py-8 text-center text-sm text-muted">Loading tasks…</div>
+        {showTasksLoading || (tasksLoading && filteredTasks.length === 0) ? (
+          <TableSkeleton rows={5} label="Loading tasks…" />
         ) : viewMode === 'kanban' ? (
           <div className="flex gap-4 overflow-x-auto pb-2 items-stretch">
             {kanbanColumnsData.map((col) => {

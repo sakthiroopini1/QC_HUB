@@ -39,6 +39,164 @@
   }
 }
 
+/* QC Animated Checklist Loader & Table Skeleton */
+.qc-loader {
+  min-height: 50vh;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1rem;
+  padding: 2rem 1rem;
+}
+
+.qc-loader--fullscreen {
+  min-height: 100vh;
+  background-color: var(--color-surface);
+}
+
+.qc-rows {
+  width: 100%;
+  max-width: 240px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.qc-row {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.qc-box {
+  width: 1.25rem;
+  height: 1.25rem;
+  border-radius: 0.375rem;
+  border: 1.5px solid var(--color-outline-strong);
+  background-color: var(--color-surface-container);
+  color: var(--color-on-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  animation: qc-box-check 1.8s ease-in-out infinite;
+  animation-delay: var(--d, 0s);
+}
+
+.qc-tick {
+  width: 0.85rem;
+  height: 0.85rem;
+}
+
+.qc-tick path {
+  stroke-dasharray: 18;
+  stroke-dashoffset: 18;
+  animation: qc-tick-draw 1.8s ease-in-out infinite;
+  animation-delay: var(--d, 0s);
+}
+
+.qc-line {
+  height: 0.6rem;
+  border-radius: 9999px;
+  background: linear-gradient(
+    90deg,
+    var(--color-surface-variant) 25%,
+    var(--color-outline) 50%,
+    var(--color-surface-variant) 75%
+  );
+  background-size: 200% 100%;
+  animation: qc-shimmer 1.4s ease-in-out infinite;
+  animation-delay: var(--d, 0s);
+}
+
+.qc-label {
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: var(--color-muted);
+  text-align: center;
+}
+
+.qc-skeleton-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  width: 100%;
+  padding: 0.5rem 0;
+}
+
+.qc-skeleton-row {
+  display: grid;
+  grid-template-columns: 1fr 2.4fr 1.2fr 0.8fr;
+  gap: 0.75rem;
+  align-items: center;
+  padding: 0.65rem 0.75rem;
+  border-radius: 0.5rem;
+  background-color: var(--color-surface);
+}
+
+.qc-skeleton-cell {
+  height: 0.75rem;
+  border-radius: 9999px;
+  background: linear-gradient(
+    90deg,
+    var(--color-surface-variant) 25%,
+    var(--color-outline) 50%,
+    var(--color-surface-variant) 75%
+  );
+  background-size: 200% 100%;
+  animation: qc-shimmer 1.4s ease-in-out infinite;
+  animation-delay: var(--d, 0s);
+}
+
+.qc-skeleton-cell--sm { width: 70%; }
+.qc-skeleton-cell--md { width: 85%; }
+.qc-skeleton-cell--lg { width: 95%; }
+
+@keyframes qc-box-check {
+  0%, 15% {
+    background-color: var(--color-surface-container);
+    border-color: var(--color-outline-strong);
+  }
+  35%, 80% {
+    background-color: var(--color-primary);
+    border-color: var(--color-primary-hover);
+  }
+  100% {
+    background-color: var(--color-surface-container);
+    border-color: var(--color-outline-strong);
+  }
+}
+
+@keyframes qc-tick-draw {
+  0%, 18% { stroke-dashoffset: 18; }
+  40%, 80% { stroke-dashoffset: 0; }
+  100% { stroke-dashoffset: 18; }
+}
+
+@keyframes qc-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .qc-box {
+    animation: none;
+    background-color: var(--color-primary);
+    border-color: var(--color-primary-hover);
+  }
+  .qc-tick path {
+    animation: none;
+    stroke-dashoffset: 0;
+  }
+  .qc-line,
+  .qc-skeleton-cell {
+    animation: none;
+    background: var(--color-surface-variant);
+  }
+}
+
 @media print {
   aside,
   .no-print {

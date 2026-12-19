@@ -21,6 +21,7 @@ import { formatAgeFromIso } from '../lib/security';
 import { useDedupedQuery, getFriendlyErrorMessage } from '../hooks/useSupabaseQuery';
 import { BugStatusBadge, SeverityBadge, SignoffBadge } from '../components/StatusBadges';
 import CustomSelect from '../components/CustomSelect';
+import QcLoader from '../components/QcLoader';
 
 const SEVERITY_COLORS = {
   Critical: '#DC2626',
@@ -493,9 +494,7 @@ export default function OverviewPage() {
       )}
 
       {loading || !metrics ? (
-        <div className="bg-surface-container border border-outline rounded-2xl p-10 text-center text-sm text-muted">
-          Loading quality overview…
-        </div>
+        <QcLoader label="Loading Quality Overview…" />
       ) : (
         <>
           {/* SECTION 1: Executive QC Overview */}

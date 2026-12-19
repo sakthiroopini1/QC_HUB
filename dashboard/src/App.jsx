@@ -2,6 +2,7 @@ import { Suspense, lazy } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import AppLayout from './components/AppLayout';
+import QcLoader from './components/QcLoader';
 import LoginPage from './pages/LoginPage';
 
 // Route-based code splitting so developer users never download Recharts analytics bundles
@@ -13,20 +14,14 @@ const TestRunInspectionPage = lazy(() => import('./pages/TestRunInspectionPage')
 const BugsPage = lazy(() => import('./pages/BugsPage'));
 
 function PageFallback() {
-  return (
-    <div className="py-16 text-center text-sm text-muted">Loading workspace…</div>
-  );
+  return <QcLoader label="Loading workspace…" />;
 }
 
 function ProtectedRoutes() {
   const { session, role, loading } = useAuth();
 
   if (loading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-surface text-sm text-muted">
-        Verifying session…
-      </div>
-    );
+    return <QcLoader label="Verifying your session…" fullScreen />;
   }
 
   if (!session || !role) {

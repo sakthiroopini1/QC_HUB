@@ -19,9 +19,11 @@ import {
 } from '../lib/security';
 import { parseBugGuidance } from '../lib/humanizeQa';
 import { useDedupedQuery, getFriendlyErrorMessage } from '../hooks/useSupabaseQuery';
+import { useDelayedLoading } from '../hooks/useDelayedLoading';
 import { BugStatusBadge, SeverityBadge } from '../components/StatusBadges';
 import CustomSelect from '../components/CustomSelect';
 import Pagination from '../components/Pagination';
+import TableSkeleton from '../components/TableSkeleton';
 
 const ALL_STATUSES = ['Open', 'In Progress', 'Ready for Retest', 'Verified / Closed'];
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
@@ -107,6 +109,8 @@ export default function BugsPage() {
 
   const rows = bugsResp?.rows || [];
   const totalCount = bugsResp?.total || 0;
+  const showListLoading = useDelayedLoading(loading);
+  const showDetailLoading = useDelayedLoading(detailLoading);
 
   // Load bug details, plain-English guidance, screenshots, and comments only when Inspect opens
   useEffect(() => {
@@ -496,10 +500,10 @@ export default function BugsPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-outline text-sm">
-              {loading ? (
+              {showListLoading || (loading && rows.length === 0) ? (
                 <tr>
-                  <td colSpan={7} className="py-10 text-center text-muted">
-                    Loading issues…
+                  <td colSpan={7} className="p-4">
+                    <TableSkeleton rows={5} label="Loading issues…" />
                   </td>
                 </tr>
               ) : rows.length === 0 ? (
@@ -625,8 +629,8 @@ export default function BugsPage() {
             </div>
 
             <div className="flex-1 overflow-y-auto p-6 flex flex-col gap-5">
-              {detailLoading ? (
-                <p className="text-sm text-muted">Loading details and screenshots…</p>
+              {showDetailLoading || (detailLoading && !bugDetail) ? (
+                <TableSkeleton rows={4} label="Loading issue details…" />
               ) : (
                 bugDetail &&
                 guidance && (

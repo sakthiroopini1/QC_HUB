@@ -20,6 +20,7 @@ import CustomSelect from '../components/CustomSelect';
 import { buildRunReviewModel, hasBugAnnotation, TRIAGE_GROUPS } from '../lib/runReviewBuilder';
 import { generateStandaloneRunReviewHtml } from '../lib/exportRunReviewHtml';
 import ScreenshotModal from '../components/ScreenshotModal';
+import QcLoader from '../components/QcLoader';
 
 function triageBadgeStyle(group) {
   switch (group) {
@@ -392,11 +393,7 @@ export default function TestRunInspectionPage() {
   }
 
   if (loading) {
-    return (
-      <div className="bg-surface-container border border-outline rounded-2xl p-12 text-center text-sm text-muted">
-        Preparing quality summary…
-      </div>
-    );
+    return <QcLoader label="Loading Test Run Inspection…" />;
   }
 
   if (error || !model) {
