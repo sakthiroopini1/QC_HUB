@@ -160,7 +160,7 @@ async function main() {
   // 3. Backfill bugs with all 10 fields and beginner-friendly actual_result
   const { data: bugs, error: bErr } = await supabase
     .from('bugs')
-    .select('id, bug_key, tc_id, title, category, severity, priority, scenario, test_type, preconditions, test_steps, expected_result, actual_result, description, repro_steps, module:modules(name)')
+    .select('id, bug_key, tc_id, title, category, severity, priority, scenario, test_type, preconditions, test_steps, expected_result, actual_result, description, repro_steps, module:modules!bugs_module_id_fkey(name)')
     .eq('project_id', project.id);
   if (bErr) throw new Error(`Failed reading bugs: ${bErr.message}`);
 

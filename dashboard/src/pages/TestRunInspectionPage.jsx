@@ -126,9 +126,9 @@ export default function TestRunInspectionPage() {
       }
 
       const extendedResultCols =
-        'id, test_case_id, module_id, screen_id, test_code, title, scenario, test_type, priority, preconditions, test_steps, status, failure_classification, is_regression, is_flaky, expected_result, actual_result, error_message, screenshot_path, annotations, test_case:test_cases(scenario, test_type, priority, preconditions, test_steps, expected_result, spec_file)';
+        'id, test_case_id, module_id, screen_id, test_code, title, scenario, test_type, priority, preconditions, test_steps, status, failure_classification, is_regression, is_flaky, expected_result, actual_result, error_message, screenshot_path, annotations, test_case:test_cases!test_results_test_case_id_fkey(scenario, test_type, priority, preconditions, test_steps, expected_result, spec_file)';
       const legacyResultCols =
-        'id, test_case_id, module_id, screen_id, test_code, title, status, failure_classification, is_regression, is_flaky, expected_result, error_message, screenshot_path, annotations, test_case:test_cases(spec_file)';
+        'id, test_case_id, module_id, screen_id, test_code, title, status, failure_classification, is_regression, is_flaky, expected_result, error_message, screenshot_path, annotations, test_case:test_cases!test_results_test_case_id_fkey(spec_file)';
 
       const fetchFailed = async () => {
         const res = await supabase

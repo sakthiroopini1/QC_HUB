@@ -168,7 +168,7 @@ async function fetchExistingBugs(supabase, projectId) {
   let hasTcIdCol = true;
   let { data, error } = await supabase
     .from('bugs')
-    .select('id, bug_key, tc_id, test_case_id, status, run_count, screenshot_paths, test_case:test_cases(test_code)')
+    .select('id, bug_key, tc_id, test_case_id, status, run_count, screenshot_paths, test_case:test_cases!bugs_test_case_id_fkey(test_code)')
     .eq('project_id', projectId)
     .limit(2000);
 
@@ -177,8 +177,8 @@ async function fetchExistingBugs(supabase, projectId) {
     if (/tc_id/i.test(error.message)) hasTcIdCol = false;
 
     const tryWithTcId = hasTcIdCol
-      ? 'id, bug_key, tc_id, test_case_id, status, screenshot_paths, test_case:test_cases(test_code)'
-      : 'id, bug_key, test_case_id, status, screenshot_paths, test_case:test_cases(test_code)';
+      ? 'id, bug_key, tc_id, test_case_id, status, screenshot_paths, test_case:test_cases!bugs_test_case_id_fkey(test_code)'
+      : 'id, bug_key, test_case_id, status, screenshot_paths, test_case:test_cases!bugs_test_case_id_fkey(test_code)';
     const second = await supabase
       .from('bugs')
       .select(tryWithTcId)
@@ -192,7 +192,7 @@ async function fetchExistingBugs(supabase, projectId) {
       hasRunCountCol = false;
       const third = await supabase
         .from('bugs')
-        .select('id, bug_key, test_case_id, status, screenshot_paths, test_case:test_cases(test_code)')
+        .select('id, bug_key, test_case_id, status, screenshot_paths, test_case:test_cases!bugs_test_case_id_fkey(test_code)')
         .eq('project_id', projectId)
         .limit(2000);
       data = third.data;

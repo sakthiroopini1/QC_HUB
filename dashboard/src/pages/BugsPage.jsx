@@ -84,7 +84,7 @@ export default function BugsPage() {
       let query = supabase
         .from('bugs')
         .select(
-          'id, project_id, bug_key, title, severity, status, staging_url, build_version, reopen_count, screenshot_paths, first_seen_at, updated_at, module:modules(name), screen:screens(name), project:projects(name)',
+          'id, project_id, bug_key, title, severity, status, staging_url, build_version, reopen_count, screenshot_paths, first_seen_at, updated_at, module:modules!bugs_module_id_fkey(name), screen:screens!bugs_screen_id_fkey(name), project:projects(name)',
           { count: 'exact' }
         )
         .order('first_seen_at', { ascending: false })
@@ -129,9 +129,9 @@ export default function BugsPage() {
     setRemovingShotPath(null);
 
     const extendedSelect =
-      'id, project_id, bug_key, tc_id, category, test_type, priority, severity, title, scenario, preconditions, test_steps, expected_result, actual_result, description, repro_steps, staging_url, git_branch, build_version, status, reopen_count, screenshot_paths, first_seen_at, updated_at, module:modules(name), screen:screens(name), project:projects(name), test_case:test_cases(test_code, scenario, test_type, priority, preconditions, test_steps, expected_result), test_result:test_results(error_message)';
+      'id, project_id, bug_key, tc_id, category, test_type, priority, severity, title, scenario, preconditions, test_steps, expected_result, actual_result, description, repro_steps, staging_url, git_branch, build_version, status, reopen_count, screenshot_paths, first_seen_at, updated_at, module:modules!bugs_module_id_fkey(name), screen:screens!bugs_screen_id_fkey(name), project:projects(name), test_case:test_cases!bugs_test_case_id_fkey(test_code, scenario, test_type, priority, preconditions, test_steps, expected_result), test_result:test_results!bugs_test_result_id_fkey(error_message)';
     const legacySelect =
-      'id, project_id, bug_key, category, severity, title, description, repro_steps, staging_url, git_branch, build_version, status, reopen_count, screenshot_paths, first_seen_at, updated_at, module:modules(name), screen:screens(name), project:projects(name)';
+      'id, project_id, bug_key, category, severity, title, description, repro_steps, staging_url, git_branch, build_version, status, reopen_count, screenshot_paths, first_seen_at, updated_at, module:modules!bugs_module_id_fkey(name), screen:screens!bugs_screen_id_fkey(name), project:projects(name)';
 
     const fetchBugDetail = async () => {
       const first = await supabase.from('bugs').select(extendedSelect).eq('id', selectedBugId).single();
