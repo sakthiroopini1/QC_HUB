@@ -13,6 +13,7 @@ import { supabase } from '../lib/supabase';
 import { useDebounce } from '../lib/security';
 import { useDedupedQuery, getFriendlyErrorMessage } from '../hooks/useSupabaseQuery';
 import CustomSelect from '../components/CustomSelect';
+import Pagination from '../components/Pagination';
 
 export default function DailyLogsPage() {
   const { profile, role } = useAuth();
@@ -21,6 +22,8 @@ export default function DailyLogsPage() {
   const [projectFilter, setProjectFilter] = useState('all');
   const [searchInput, setSearchInput] = useState('');
   const debouncedSearch = useDebounce(searchInput, 300);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
   const [expandedIds, setExpandedIds] = useState(() => new Set());
   const initializedExpandRef = useRef(false);
 
@@ -111,6 +114,13 @@ export default function DailyLogsPage() {
       return haystack.includes(term);
     });
   }, [logs, projectFilter, debouncedSearch]);
+
+  const totalLogPages = Math.max(1, Math.ceil(filteredLogs.length / Math.max(1, pageSize)));
+  const safePage = Math.min(page, totalLogPages);
+  const paginatedLogs = useMemo(() => {
+    const start = (safePage - 1) * pageSize;
+    return filteredLogs.slice(start, start + pageSize);
+  }, [filteredLogs, safePage, pageSize]);
 
   function toggleExpand(id) {
     setExpandedIds((prev) => {
@@ -290,7 +300,10 @@ export default function DailyLogsPage() {
           <CustomSelect
             ariaLabel="Filter by Project"
             value={projectFilter}
-            onChange={setProjectFilter}
+            onChange={(val) => {
+              setProjectFilter(val);
+              setPage(1);
+            }}
             options={projectFilterOptions}
             className="min-w-[170px]"
           />
@@ -300,7 +313,10 @@ export default function DailyLogsPage() {
             <input
               type="search"
               value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
+              onChange={(e) => {
+                setSearchInput(e.target.value);
+                setPage(1);
+              }}
               placeholder="Search summaries, specs, or deliverables..."
               className="w-full pl-9 pr-3 py-2 rounded-lg border border-outline-strong bg-surface-container text-sm focus:border-primary-hover focus:outline-none"
             />
@@ -337,7 +353,7 @@ export default function DailyLogsPage() {
             <code className="font-mono">npm run daily:log</code>.
           </div>
         ) : (
-          filteredLogs.map((log) => {
+          paginatedLogs.map((log) => {
             const isEditing = editingLogId === log.id && editDraft !== null;
             const isExpanded = isEditing || expandedIds.has(log.id);
             const touchedIds = Array.isArray(log.projects_touched) ? log.projects_touched : [];
@@ -637,6 +653,23 @@ export default function DailyLogsPage() {
               </article>
             );
           })
+        )}
+
+        {!loading && (
+          <div className="bg-surface-container border border-outline rounded-2xl overflow-hidden shadow-xs">
+            <Pagination
+              currentPage={safePage}
+              totalItems={filteredLogs.length}
+              pageSize={pageSize}
+              pageSizeOptions={[5, 10, 20, 50]}
+              itemLabel="logs"
+              onPageChange={setPage}
+              onPageSizeChange={(nextSize) => {
+                setPageSize(nextSize);
+                setPage(1);
+              }}
+            />
+          </div>
         )}
       </section>
 

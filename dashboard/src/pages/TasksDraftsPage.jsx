@@ -30,6 +30,7 @@ import {
 } from '../lib/security';
 import { getFriendlyErrorMessage, useDedupedQuery } from '../hooks/useSupabaseQuery';
 import CustomSelect from '../components/CustomSelect';
+import Pagination from '../components/Pagination';
 
 const PRIORITY_OPTIONS = [
   { value: 'Critical', label: 'Critical' },
@@ -118,6 +119,8 @@ export default function TasksDraftsPage() {
   const [projectFilter, setProjectFilter] = useState('all');
   const [searchInput, setSearchInput] = useState('');
   const debouncedSearch = useDebounce(searchInput, 250);
+  const [listPage, setListPage] = useState(1);
+  const [listPageSize, setListPageSize] = useState(10);
 
   // Drag-and-drop state
   const [draggedTaskId, setDraggedTaskId] = useState(null);
@@ -294,6 +297,13 @@ export default function TasksDraftsPage() {
       })),
     [filteredTasks]
   );
+
+  const totalTaskPages = Math.max(1, Math.ceil(filteredTasks.length / Math.max(1, listPageSize)));
+  const safeListPage = Math.min(listPage, totalTaskPages);
+  const paginatedListTasks = useMemo(() => {
+    const start = (safeListPage - 1) * listPageSize;
+    return filteredTasks.slice(start, start + listPageSize);
+  }, [filteredTasks, safeListPage, listPageSize]);
 
   function getDraftField(draft) {
     const overrides = draftEdits[draft.id];
@@ -986,6 +996,20 @@ export default function TasksDraftsPage() {
                 </article>
               );
             })}
+            <div className="rounded-xl border border-outline overflow-hidden mt-1">
+              <Pagination
+                currentPage={safeListPage}
+                totalItems={filteredTasks.length}
+                pageSize={listPageSize}
+                pageSizeOptions={[10, 20, 50]}
+                itemLabel="tasks"
+                onPageChange={setListPage}
+                onPageSizeChange={(nextSize) => {
+                  setListPageSize(nextSize);
+                  setListPage(1);
+                }}
+              />
+            </div>
           </div>
         )}
 
@@ -1041,14 +1065,20 @@ export default function TasksDraftsPage() {
             <CustomSelect
               ariaLabel="Filter Tasks by Status"
               value={statusFilter}
-              onChange={setStatusFilter}
+              onChange={(val) => {
+                setStatusFilter(val);
+                setListPage(1);
+              }}
               options={TASK_STATUS_FILTER_OPTIONS}
               className="min-w-[205px]"
             />
             <CustomSelect
               ariaLabel="Filter Tasks by Project"
               value={projectFilter}
-              onChange={setProjectFilter}
+              onChange={(val) => {
+                setProjectFilter(val);
+                setListPage(1);
+              }}
               options={projectFilterOptions}
               className="min-w-[170px]"
             />
@@ -1057,7 +1087,10 @@ export default function TasksDraftsPage() {
               <input
                 type="search"
                 value={searchInput}
-                onChange={(e) => setSearchInput(e.target.value)}
+                onChange={(e) => {
+                  setSearchInput(e.target.value);
+                  setListPage(1);
+                }}
                 placeholder="Search tasks..."
                 className="w-full pl-9 pr-3 py-2 rounded-lg border border-outline-strong bg-surface text-sm focus:border-primary-hover focus:outline-none"
               />
@@ -1445,7 +1478,7 @@ export default function TasksDraftsPage() {
           </div>
         ) : (
           <div className="flex flex-col gap-3">
-            {filteredTasks.map((task) => {
+            {paginatedListTasks.map((task) => {
               const isBusy = busyTaskId === task.id;
               const isEditing = editingTaskId === task.id && taskEditForm !== null;
               const isLogged = Boolean(task.logged_to_daily_log_date);
@@ -1751,6 +1784,20 @@ export default function TasksDraftsPage() {
                 </article>
               );
             })}
+            <div className="rounded-xl border border-outline overflow-hidden mt-1">
+              <Pagination
+                currentPage={safeListPage}
+                totalItems={filteredTasks.length}
+                pageSize={listPageSize}
+                pageSizeOptions={[10, 20, 50]}
+                itemLabel="tasks"
+                onPageChange={setListPage}
+                onPageSizeChange={(nextSize) => {
+                  setListPageSize(nextSize);
+                  setListPage(1);
+                }}
+              />
+            </div>
           </div>
         )}
       </section>

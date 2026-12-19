@@ -1,20 +1,20 @@
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Eye, ChevronLeft, ChevronRight } from 'lucide-react';
+import { Eye } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { formatDurationMs, formatShortDate } from '../lib/security';
 import { useDedupedQuery } from '../hooks/useSupabaseQuery';
 import CustomSelect from '../components/CustomSelect';
+import Pagination from '../components/Pagination';
 import { ClassificationBadge } from '../components/StatusBadges';
-
-const PAGE_SIZE = 25;
 
 export default function TestRunsPage() {
   const [projectFilter, setProjectFilter] = useState('all');
   const [envFilter, setEnvFilter] = useState('all');
   const [branchFilter, setBranchFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
-  const [page, setPage] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
 
   const { data: projects } = useDedupedQuery(
     'runs:projects',
@@ -26,8 +26,10 @@ export default function TestRunsPage() {
   );
 
   const { data: runsResp, loading, error } = useDedupedQuery(
-    `runs:list:${projectFilter}:${envFilter}:${branchFilter}:${statusFilter}:${page}`,
+    `runs:list:${projectFilter}:${envFilter}:${branchFilter}:${statusFilter}:${page}:${pageSize}`,
     async () => {
+      const from = (page - 1) * pageSize;
+      const to = from + pageSize - 1;
       const baseCols =
         'id, project_id, run_label, environment, build_version, git_branch, total_tests, passed, failed, skipped, blocked, new_bugs_count, existing_issues_count, duration_ms, executed_at, review_summary, project:projects(name)';
 
@@ -36,7 +38,7 @@ export default function TestRunsPage() {
           .from('test_runs')
           .select(cols, { count: 'exact' })
           .order('executed_at', { ascending: false })
-          .range(page * PAGE_SIZE, (page + 1) * PAGE_SIZE - 1);
+          .range(from, to);
 
         if (projectFilter !== 'all') q = q.eq('project_id', projectFilter);
         if (envFilter !== 'all') q = q.eq('environment', envFilter);
@@ -56,12 +58,11 @@ export default function TestRunsPage() {
       if (qErr) throw qErr;
       return { rows: data || [], total: count || 0 };
     },
-    [projectFilter, envFilter, branchFilter, statusFilter, page]
+    [projectFilter, envFilter, branchFilter, statusFilter, page, pageSize]
   );
 
   const rows = runsResp?.rows || [];
   const totalCount = runsResp?.total || 0;
-  const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
 
   const branches = useMemo(() => {
     const set = new Set(rows.map((r) => r.git_branch).filter(Boolean));
@@ -89,7 +90,7 @@ export default function TestRunsPage() {
           value={projectFilter}
           onChange={(val) => {
             setProjectFilter(val);
-            setPage(0);
+            setPage(1);
           }}
           options={[
             { value: 'all', label: 'All Projects' },
@@ -103,7 +104,7 @@ export default function TestRunsPage() {
           value={envFilter}
           onChange={(val) => {
             setEnvFilter(val);
-            setPage(0);
+            setPage(1);
           }}
           options={[
             { value: 'all', label: 'All Environments' },
@@ -117,7 +118,7 @@ export default function TestRunsPage() {
           value={branchFilter}
           onChange={(val) => {
             setBranchFilter(val);
-            setPage(0);
+            setPage(1);
           }}
           options={[
             { value: 'all', label: 'All Branches' },
@@ -131,7 +132,7 @@ export default function TestRunsPage() {
           value={statusFilter}
           onChange={(val) => {
             setStatusFilter(val);
-            setPage(0);
+            setPage(1);
           }}
           options={[
             { value: 'all', label: 'All Outcomes' },
@@ -242,31 +243,18 @@ export default function TestRunsPage() {
           </table>
         </div>
 
-        <div className="flex items-center justify-between px-4 py-3 border-t border-outline text-xs text-muted">
-          <span>
-            Page {page + 1} of {totalPages}
-          </span>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={page === 0}
-              onClick={() => setPage((p) => Math.max(0, p - 1))}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-outline disabled:opacity-40 cursor-pointer"
-            >
-              <ChevronLeft className="w-3.5 h-3.5" />
-              Prev
-            </button>
-            <button
-              type="button"
-              disabled={page + 1 >= totalPages}
-              onClick={() => setPage((p) => p + 1)}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-outline disabled:opacity-40 cursor-pointer"
-            >
-              Next
-              <ChevronRight className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
+        <Pagination
+          currentPage={page}
+          totalItems={totalCount}
+          pageSize={pageSize}
+          pageSizeOptions={[10, 20, 50]}
+          itemLabel="runs"
+          onPageChange={setPage}
+          onPageSizeChange={(nextSize) => {
+            setPageSize(nextSize);
+            setPage(1);
+          }}
+        />
       </section>
     </div>
   );

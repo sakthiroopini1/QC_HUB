@@ -5,8 +5,6 @@ import {
   ExternalLink,
   MessageSquarePlus,
   X,
-  ChevronLeft,
-  ChevronRight,
   Image as ImageIcon,
   Upload,
   Trash2,
@@ -23,8 +21,8 @@ import { parseBugGuidance } from '../lib/humanizeQa';
 import { useDedupedQuery, getFriendlyErrorMessage } from '../hooks/useSupabaseQuery';
 import { BugStatusBadge, SeverityBadge } from '../components/StatusBadges';
 import CustomSelect from '../components/CustomSelect';
+import Pagination from '../components/Pagination';
 
-const PAGE_SIZE = 25;
 const ALL_STATUSES = ['Open', 'In Progress', 'Ready for Retest', 'Verified / Closed'];
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
 const ALLOWED_MIME = new Set(['image/png', 'image/jpeg', 'image/webp']);
@@ -40,7 +38,8 @@ export default function BugsPage() {
   const [statusFilter, setStatusFilter] = useState('all');
   const [severityFilter, setSeverityFilter] = useState('all');
   const [projectFilter, setProjectFilter] = useState('all');
-  const [page, setPage] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
 
   const [selectedBugId, setSelectedBugId] = useState(null);
   const [bugDetail, setBugDetail] = useState(null);
@@ -71,8 +70,10 @@ export default function BugsPage() {
     error,
     refetch,
   } = useDedupedQuery(
-    `bugs:list:${projectFilter}:${statusFilter}:${severityFilter}:${debouncedSearch}:${page}`,
+    `bugs:list:${projectFilter}:${statusFilter}:${severityFilter}:${debouncedSearch}:${page}:${pageSize}`,
     async () => {
+      const from = (page - 1) * pageSize;
+      const to = from + pageSize - 1;
       let query = supabase
         .from('bugs')
         .select(
@@ -80,7 +81,7 @@ export default function BugsPage() {
           { count: 'exact' }
         )
         .order('first_seen_at', { ascending: false })
-        .range(page * PAGE_SIZE, (page + 1) * PAGE_SIZE - 1);
+        .range(from, to);
 
       if (projectFilter !== 'all') query = query.eq('project_id', projectFilter);
       if (statusFilter !== 'all') query = query.eq('status', statusFilter);
@@ -94,12 +95,11 @@ export default function BugsPage() {
       if (qErr) throw qErr;
       return { rows: data || [], total: count || 0 };
     },
-    [projectFilter, statusFilter, severityFilter, debouncedSearch, page]
+    [projectFilter, statusFilter, severityFilter, debouncedSearch, page, pageSize]
   );
 
   const rows = bugsResp?.rows || [];
   const totalCount = bugsResp?.total || 0;
-  const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
 
   // Load bug details, plain-English guidance, screenshots, and comments only when Inspect opens
   useEffect(() => {
@@ -418,7 +418,7 @@ export default function BugsPage() {
             value={searchInput}
             onChange={(e) => {
               setSearchInput(e.target.value);
-              setPage(0);
+              setPage(1);
             }}
             placeholder="Search by bug ID, screen, or title..."
             className="w-full pl-9 pr-3 py-2 rounded-lg border border-outline-strong bg-surface-container text-sm focus:border-primary-hover focus:outline-none"
@@ -430,7 +430,7 @@ export default function BugsPage() {
           value={statusFilter}
           onChange={(val) => {
             setStatusFilter(val);
-            setPage(0);
+            setPage(1);
           }}
           options={[
             { value: 'all', label: 'All Statuses' },
@@ -444,7 +444,7 @@ export default function BugsPage() {
           value={severityFilter}
           onChange={(val) => {
             setSeverityFilter(val);
-            setPage(0);
+            setPage(1);
           }}
           options={[
             { value: 'all', label: 'All Priorities' },
@@ -458,7 +458,7 @@ export default function BugsPage() {
           value={projectFilter}
           onChange={(val) => {
             setProjectFilter(val);
-            setPage(0);
+            setPage(1);
           }}
           options={[
             { value: 'all', label: 'All Products' },
@@ -563,31 +563,18 @@ export default function BugsPage() {
         </div>
 
         {/* Pagination */}
-        <div className="flex items-center justify-between px-4 py-3 border-t border-outline text-xs text-muted">
-          <span>
-            Page {page + 1} of {totalPages}
-          </span>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={page === 0}
-              onClick={() => setPage((p) => Math.max(0, p - 1))}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-outline disabled:opacity-40 cursor-pointer"
-            >
-              <ChevronLeft className="w-3.5 h-3.5" />
-              Prev
-            </button>
-            <button
-              type="button"
-              disabled={page + 1 >= totalPages}
-              onClick={() => setPage((p) => p + 1)}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-outline disabled:opacity-40 cursor-pointer"
-            >
-              Next
-              <ChevronRight className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
+        <Pagination
+          currentPage={page}
+          totalItems={totalCount}
+          pageSize={pageSize}
+          pageSizeOptions={[10, 20, 50, 100]}
+          itemLabel="bugs"
+          onPageChange={setPage}
+          onPageSizeChange={(nextSize) => {
+            setPageSize(nextSize);
+            setPage(1);
+          }}
+        />
       </section>
 
       {/* Bug Inspect Modal */}
