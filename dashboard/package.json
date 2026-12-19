@@ -1,0 +1,25 @@
+{
+  "name": "qc-hub-dashboard",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "2.120.0",
+    "lucide-react": "0.475.0",
+    "react": "19.0.0",
+    "react-dom": "19.0.0",
+    "react-router-dom": "7.18.7",
+    "recharts": "2.15.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "4.0.8",
+    "@vitejs/plugin-react": "4.3.4",
+    "tailwindcss": "4.0.8",
+    "vite": "6.1.1"
+  }
+}

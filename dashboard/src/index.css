@@ -1,0 +1,65 @@
+@import "tailwindcss";
+
+@theme {
+  --color-primary: #F5C400;
+  --color-on-primary: #111827;
+  --color-primary-hover: #EAB308;
+  --color-primary-tint: #FEFCE8;
+  --color-avatar-amber: #EAB308;
+  --color-surface: #FAF9F0;
+  --color-on-surface: #111827;
+  --color-surface-container: #FFFFFF;
+  --color-surface-container-low: #FEFCE8;
+  --color-surface-variant: #F3F4F6;
+  --color-on-surface-variant: #4B5563;
+  --color-muted: #6B7280;
+  --color-outline: #EAECEF;
+  --color-outline-strong: #D1D5DB;
+  --color-success: #15803D;
+  --color-success-accent: #16A34A;
+  --color-info: #1D4ED8;
+  --color-info-bright: #2563EB;
+  --color-error: #DC2626;
+  --color-error-tint: #FEF2F2;
+  --color-warning: #D97706;
+  --color-warning-tint: #FFFBEB;
+
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-headline: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-title: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-body: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  body {
+    background-color: var(--color-surface);
+    color: var(--color-on-surface);
+    font-family: var(--font-body);
+  }
+}
+
+@media print {
+  aside,
+  .no-print {
+    display: none !important;
+  }
+  body,
+  main {
+    background: #FFFFFF !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+  .print-break-inside-avoid {
+    break-inside: avoid;
+  }
+  .overflow-auto,
+  .overflow-x-auto {
+    max-height: none !important;
+    overflow: visible !important;
+  }
+  #cases,
+  #speed {
+    break-before: page;
+  }
+}

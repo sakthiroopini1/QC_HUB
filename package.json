@@ -1,0 +1,26 @@
+{
+  "name": "qc-engineering-hub",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "description": "Multi-Project QC Engineering Hub — Supabase schema, reusable Playwright uploader CLI, and Vite+React dashboard",
+  "scripts": {
+    "test:classifier": "node uploader/classify-failure.test.js",
+    "test:chat-classifier": "node uploader/classify-chat-task.test.js",
+    "qc:upload": "node uploader/upload-test-run.js",
+    "audit:upload": "node uploader/upload-audit.js",
+    "bugs:seed": "node uploader/seed-known-bugs.js",
+    "daily:brief": "node uploader/daily-brief.js",
+    "daily:log": "node uploader/daily-log.js",
+    "chat:auth": "node uploader/gchat-auth.js",
+    "chat:sync": "node uploader/sync-chat-drafts.js",
+    "chat:drafts": "node uploader/manage-task-drafts.js",
+    "dashboard": "npm --prefix dashboard run dev",
+    "dashboard:build": "npm --prefix dashboard run build",
+    "dashboard:preview": "npm --prefix dashboard run preview"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "2.120.0",
+    "dotenv": "16.4.7"
+  }
+}
