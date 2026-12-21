@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Check,
@@ -212,6 +212,15 @@ export default function TasksDraftsPage() {
   const [actionError, setActionError] = useState('');
   const [actionNotice, setActionNotice] = useState('');
 
+  // Auto-dismiss success/info banners after 3.5 seconds; keep error banners until manually dismissed
+  useEffect(() => {
+    if (!actionNotice) return undefined;
+    const timerId = window.setTimeout(() => {
+      setActionNotice('');
+    }, 3500);
+    return () => window.clearTimeout(timerId);
+  }, [actionNotice]);
+
   function handleSetViewMode(nextMode) {
     setViewMode(nextMode);
     try {
@@ -343,7 +352,7 @@ export default function TasksDraftsPage() {
   const filteredTasks = useMemo(() => {
     const term = debouncedSearch.trim().toLowerCase();
     return (tasks || []).filter((task) => {
-      if (viewMode === 'list' && statusFilter === 'active' && task.status === 'Done') return false;
+      if (statusFilter === 'active' && task.status === 'Done') return false;
       if (statusFilter !== 'active' && statusFilter !== 'all' && task.status !== statusFilter) {
         return false;
       }
@@ -362,13 +371,15 @@ export default function TasksDraftsPage() {
         .toLowerCase();
       return haystack.includes(term);
     });
-  }, [tasks, viewMode, statusFilter, projectFilter, debouncedSearch, projectMap]);
+  }, [tasks, statusFilter, projectFilter, debouncedSearch, projectMap]);
 
   const kanbanColumnsData = useMemo(() => {
     const visibleCols =
-      statusFilter !== 'active' && statusFilter !== 'all'
-        ? KANBAN_COLUMNS.filter((c) => c.key === statusFilter)
-        : KANBAN_COLUMNS;
+      statusFilter === 'active'
+        ? KANBAN_COLUMNS.filter((c) => c.key !== 'Done')
+        : statusFilter !== 'all'
+          ? KANBAN_COLUMNS.filter((c) => c.key === statusFilter)
+          : KANBAN_COLUMNS;
     return visibleCols.map((col) => ({
       ...col,
       tasks: filteredTasks.filter((t) => t.status === col.key),

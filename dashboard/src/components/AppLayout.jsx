@@ -72,8 +72,8 @@ export default function AppLayout() {
   const initial = displayName.charAt(0).toUpperCase();
 
   const sidebarContent = (
-    <div className="h-full flex flex-col justify-between bg-surface-container border-r border-outline">
-      <div>
+    <div className="h-full flex flex-col bg-surface-container border-r border-outline overflow-hidden">
+      <div className="flex-1 overflow-y-auto min-h-0">
         <div className="px-6 pt-6 pb-4">
           <div className="flex items-center gap-2">
             <span className="w-2.5 h-2.5 rounded-full bg-primary inline-block shrink-0" />
@@ -121,7 +121,7 @@ export default function AppLayout() {
         </nav>
       </div>
 
-      <div className="p-4 border-t border-outline flex flex-col gap-3">
+      <div className="p-4 border-t border-outline flex flex-col gap-3 shrink-0">
         <div className="flex items-center gap-3">
           <div className="w-9 h-9 rounded-full bg-avatar-amber text-on-primary flex items-center justify-center shrink-0 font-semibold text-sm">
             {initial}
@@ -160,7 +160,7 @@ export default function AppLayout() {
   return (
     <div className="min-h-screen w-full flex bg-surface">
       {/* Desktop 220px Sidebar */}
-      <aside className="hidden lg:block w-[220px] shrink-0 sticky top-0 h-screen">
+      <aside className="hidden lg:block w-[220px] shrink-0 sticky top-0 h-dvh">
         {sidebarContent}
       </aside>
 
@@ -183,7 +183,7 @@ export default function AppLayout() {
 
         {mobileNavOpen && (
           <div className="lg:hidden fixed inset-0 z-40 flex">
-            <div className="w-[240px] h-full">{sidebarContent}</div>
+            <div className="w-[240px] h-dvh">{sidebarContent}</div>
             <div
               className="flex-1 bg-black/40"
               onClick={() => setMobileNavOpen(false)}
