@@ -387,7 +387,7 @@ CREATE TABLE IF NOT EXISTS public.qc_tasks (
   source_url text NOT NULL DEFAULT '',
   sender_name text NOT NULL DEFAULT '',
   priority text NOT NULL DEFAULT 'Medium' CHECK (priority IN ('Critical', 'High', 'Medium', 'Low')),
-  status text NOT NULL DEFAULT 'To Do' CHECK (status IN ('To Do', 'In Progress', 'On Hold / Waiting for Data', 'Done')),
+  status text NOT NULL DEFAULT 'To Do' CHECK (status IN ('To Do', 'In Progress', 'On Hold / Waiting for Data', 'Brainstorming', 'Recurring Task', 'Done')),
   due_date date,
   completed_at timestamptz,
   logged_to_daily_log_id uuid REFERENCES public.daily_work_logs(id) ON DELETE SET NULL,
@@ -892,7 +892,8 @@ CREATE OR REPLACE FUNCTION public.promote_task_draft(
   p_title text DEFAULT NULL,
   p_project_id uuid DEFAULT NULL,
   p_priority text DEFAULT 'Medium',
-  p_notes text DEFAULT NULL
+  p_notes text DEFAULT NULL,
+  p_status text DEFAULT 'To Do'
 )
 RETURNS public.qc_tasks
 LANGUAGE plpgsql
@@ -907,6 +908,7 @@ DECLARE
   v_title text;
   v_project_id uuid;
   v_priority text;
+  v_status text;
 BEGIN
   v_uid := (SELECT auth.uid());
   IF v_uid IS NULL THEN
@@ -945,6 +947,11 @@ BEGIN
     RAISE EXCEPTION 'Please choose a valid priority (Critical, High, Medium, or Low).' USING ERRCODE = '22023';
   END IF;
 
+  v_status := COALESCE(NULLIF(trim(COALESCE(p_status, '')), ''), 'To Do');
+  IF v_status NOT IN ('To Do', 'In Progress', 'On Hold / Waiting for Data', 'Brainstorming', 'Recurring Task') THEN
+    RAISE EXCEPTION 'Please choose a valid status.' USING ERRCODE = '22023';
+  END IF;
+
   v_project_id := COALESCE(p_project_id, v_draft.project_id);
 
   INSERT INTO public.qc_tasks (
@@ -969,7 +976,7 @@ BEGIN
     v_draft.source_url,
     v_draft.sender_name,
     v_priority,
-    'To Do'
+    v_status
   )
   RETURNING * INTO v_task;
 
@@ -1119,8 +1126,8 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.promote_task_draft(uuid, text, uuid, text, text) FROM PUBLIC, anon;
-GRANT EXECUTE ON FUNCTION public.promote_task_draft(uuid, text, uuid, text, text) TO authenticated;
+REVOKE ALL ON FUNCTION public.promote_task_draft(uuid, text, uuid, text, text, text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.promote_task_draft(uuid, text, uuid, text, text, text) TO authenticated;
 
 REVOKE ALL ON FUNCTION public.complete_qc_task(uuid, date) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.complete_qc_task(uuid, date) TO authenticated;
