@@ -126,18 +126,8 @@ async function main() {
     new Set([project.id, ...(touchedRows || []).map((r) => r.id)])
   );
 
-  // Auto-capture tests_ran_count from test_runs on logDate (IST window) when omitted
-  let testsRanCount = payloadPreview.tests_ran_count;
-  if (testsRanCount === undefined) {
-    const startUtc = new Date(`${logDate}T00:00:00+05:30`).toISOString();
-    const endUtc = new Date(new Date(`${logDate}T00:00:00+05:30`).getTime() + 86400000).toISOString();
-    const { data: dayRuns } = await supabase
-      .from('test_runs')
-      .select('total_tests')
-      .gte('executed_at', startUtc)
-      .lt('executed_at', endUtc);
-    testsRanCount = (dayRuns || []).reduce((sum, r) => sum + (Number(r.total_tests) || 0), 0);
-  }
+  const startUtc = new Date(`${logDate}T00:00:00+05:30`).toISOString();
+  const endUtc = new Date(new Date(`${logDate}T00:00:00+05:30`).getTime() + 86400000).toISOString();
 
   const { data: existingDayLog } = await supabase
     .from('daily_work_logs')
@@ -166,6 +156,51 @@ async function main() {
     : [];
   const mergedProjectsTouched = Array.from(new Set([...existingTouched, ...projectsTouched]));
 
+  // Auto-capture tests_ran_count from latest run per (project_id, module_scope, git_branch)
+  // within the IST logDate window so re-runs / re-uploads don't double-count tests.
+  let testsRanCount = payloadPreview.tests_ran_count;
+  if (testsRanCount === undefined) {
+    const { data: dayRuns } = await supabase
+      .from('test_runs')
+      .select('project_id, module_scope, git_branch, total_tests, executed_at')
+      .in('project_id', mergedProjectsTouched)
+      .gte('executed_at', startUtc)
+      .lt('executed_at', endUtc)
+      .order('executed_at', { ascending: false });
+
+    const latestByScope = new Map();
+    for (const run of dayRuns || []) {
+      const scopeKey = [
+        run.project_id || '',
+        String(run.module_scope || 'All Modules').trim().toLowerCase(),
+        String(run.git_branch || 'local').trim().toLowerCase(),
+      ].join('::');
+      if (!latestByScope.has(scopeKey)) {
+        latestByScope.set(scopeKey, Number(run.total_tests) || 0);
+      }
+    }
+    testsRanCount = Array.from(latestByScope.values()).reduce((sum, n) => sum + n, 0);
+  }
+
+  // Auto-capture unique spec files created on logDate (IST) when --spec-files is omitted.
+  let specFilesGeneratedCount = payloadPreview.spec_files_generated_count;
+  if (specFilesGeneratedCount === undefined) {
+    const { data: dayCases } = await supabase
+      .from('test_cases')
+      .select('project_id, spec_file')
+      .in('project_id', mergedProjectsTouched)
+      .gte('created_at', startUtc)
+      .lt('created_at', endUtc)
+      .neq('spec_file', '');
+
+    const uniqueSpecs = new Set();
+    for (const tc of dayCases || []) {
+      const norm = String(tc.spec_file || '').trim().replace(/\\/g, '/').toLowerCase();
+      if (norm) uniqueSpecs.add(`${tc.project_id || ''}::${norm}`);
+    }
+    specFilesGeneratedCount = uniqueSpecs.size;
+  }
+
   const projectsWorkedCount =
     payloadPreview.projects_worked_count !== undefined
       ? payloadPreview.projects_worked_count
@@ -176,13 +211,11 @@ async function main() {
     off_chat_tasks: mergedOffChat,
     tests_ran_count: testsRanCount,
     projects_worked_count: projectsWorkedCount,
+    spec_files_generated_count: specFilesGeneratedCount,
     project_id: project.id,
     projects_touched: mergedProjectsTouched,
     logged_by: loggedBy,
   };
-  if (upsertPayload.spec_files_generated_count === undefined) {
-    delete upsertPayload.spec_files_generated_count;
-  }
 
   const { data, error } = await supabase
     .from('daily_work_logs')

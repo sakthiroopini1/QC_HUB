@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Link } from 'react-router-dom';
 import {
   Check,
   CheckCircle2,
+  ChevronDown,
   ExternalLink,
   GripVertical,
   History,
@@ -153,6 +155,139 @@ function formatTimePill(isoOrDate) {
 
 function getTodayIstDateString() {
   return new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+const STATUS_DOT_CLASSES = {
+  'To Do': 'bg-on-surface-variant',
+  'In Progress': 'bg-primary',
+  'On Hold / Waiting for Data': 'bg-amber-600',
+  Brainstorming: 'bg-indigo-500',
+  'Recurring Task': 'bg-teal-600',
+  Done: 'bg-success',
+};
+
+function StatusChipDropdown({ value, options, onChange, disabled = false, ariaLabel }) {
+  const [open, setOpen] = useState(false);
+  const [coords, setCoords] = useState({ top: 0, left: 0, openUp: false });
+  const triggerRef = useRef(null);
+  const menuRef = useRef(null);
+
+  useEffect(() => {
+    if (!open) return undefined;
+
+    function updatePosition() {
+      const btn = triggerRef.current;
+      if (!btn) return;
+      const rect = btn.getBoundingClientRect();
+      const menuHeight = 250;
+      const spaceBelow = window.innerHeight - rect.bottom;
+      const openUp = spaceBelow < menuHeight && rect.top > menuHeight;
+      setCoords({
+        top: openUp ? rect.top - 6 : rect.bottom + 6,
+        left: Math.min(Math.max(8, rect.left), window.innerWidth - 230),
+        openUp,
+      });
+    }
+
+    updatePosition();
+
+    function handleClickOutside(e) {
+      if (
+        triggerRef.current &&
+        !triggerRef.current.contains(e.target) &&
+        menuRef.current &&
+        !menuRef.current.contains(e.target)
+      ) {
+        setOpen(false);
+      }
+    }
+
+    function handleKeyDown(e) {
+      if (e.key === 'Escape') setOpen(false);
+    }
+
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('scroll', updatePosition, true);
+    window.addEventListener('resize', updatePosition);
+
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('scroll', updatePosition, true);
+      window.removeEventListener('resize', updatePosition);
+    };
+  }, [open]);
+
+  const badgeStyle = STATUS_BADGE_STYLES[value] || STATUS_BADGE_STYLES['To Do'];
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        disabled={disabled}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label={ariaLabel}
+        onClick={() => setOpen((v) => !v)}
+        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold whitespace-nowrap cursor-pointer transition-opacity disabled:opacity-50 ${badgeStyle}`}
+      >
+        <span>{value}</span>
+        <ChevronDown
+          className={`w-3 h-3 shrink-0 transition-transform duration-150 ${
+            open ? 'rotate-180' : ''
+          }`}
+          aria-hidden="true"
+        />
+      </button>
+
+      {open &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="listbox"
+            aria-label={ariaLabel}
+            style={{
+              position: 'fixed',
+              top: `${coords.top}px`,
+              left: `${coords.left}px`,
+              transform: coords.openUp ? 'translateY(-100%)' : 'none',
+            }}
+            className="z-[60] w-[222px] rounded-xl bg-surface-container border border-outline shadow-xl py-1.5"
+          >
+            {options.map((opt) => {
+              const selected = opt.value === value;
+              const dotClass = STATUS_DOT_CLASSES[opt.value] || 'bg-muted';
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  onClick={() => {
+                    setOpen(false);
+                    if (opt.value !== value) onChange(opt.value);
+                  }}
+                  className={`w-full px-3 py-1.5 text-left text-xs flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                    selected
+                      ? 'bg-primary-tint text-on-surface font-semibold'
+                      : 'text-on-surface-variant hover:bg-surface-variant font-medium'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2 min-w-0">
+                    <span className={`w-2 h-2 rounded-full shrink-0 ${dotClass}`} aria-hidden="true" />
+                    <span className="truncate">{opt.label}</span>
+                  </span>
+                  {selected && <Check className="w-3.5 h-3.5 text-on-surface shrink-0" />}
+                </button>
+              );
+            })}
+          </div>,
+          document.body
+        )}
+    </>
+  );
 }
 
 export default function TasksDraftsPage() {
@@ -1209,8 +1344,6 @@ export default function TasksDraftsPage() {
                         const isLogged = Boolean(task.logged_to_daily_log_date);
                         const projName = task.project_id ? projectMap.get(task.project_id) : '';
                         const safeUrl = sanitizeExternalUrl(task.source_url);
-                        const statusStyle =
-                          STATUS_BADGE_STYLES[task.status] || STATUS_BADGE_STYLES['To Do'];
                         const priorityStyle =
                           PRIORITY_BADGE_STYLES[task.priority] || PRIORITY_BADGE_STYLES.Medium;
 
@@ -1278,36 +1411,17 @@ export default function TasksDraftsPage() {
                             </td>
 
                             <td className="py-3 px-4 whitespace-nowrap">
-                              <div className="flex items-center gap-2">
-                                <span
-                                  className={`inline-flex px-2.5 py-1 rounded-full text-[11px] font-semibold whitespace-nowrap ${statusStyle}`}
-                                >
-                                  {task.status}
-                                </span>
-                                <CustomSelect
-                                  size="sm"
-                                  ariaLabel={`Change status for ${task.title}`}
-                                  value={task.status}
-                                  disabled={isBusy}
-                                  onChange={(val) => handleTaskStatusChange(task, val)}
-                                  options={TASK_COLUMN_OPTIONS}
-                                  className="min-w-[130px]"
-                                />
-                              </div>
+                              <StatusChipDropdown
+                                ariaLabel={`Change status for ${task.title}`}
+                                value={task.status}
+                                disabled={isBusy}
+                                options={TASK_COLUMN_OPTIONS}
+                                onChange={(val) => handleTaskStatusChange(task, val)}
+                              />
                             </td>
 
                             <td className="py-3 px-4 whitespace-nowrap text-right">
                               <div className="inline-flex items-center gap-1.5">
-                                {task.status !== 'Done' && (
-                                  <button
-                                    type="button"
-                                    disabled={isBusy}
-                                    onClick={() => handleTaskStatusChange(task, 'Done')}
-                                    className="px-2.5 py-1.5 rounded-lg bg-primary hover:bg-primary-hover text-on-primary text-xs font-semibold disabled:opacity-50 cursor-pointer"
-                                  >
-                                    Mark Done
-                                  </button>
-                                )}
                                 <button
                                   type="button"
                                   disabled={isBusy}

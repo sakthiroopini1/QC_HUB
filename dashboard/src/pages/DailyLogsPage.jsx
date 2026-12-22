@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Plus,
   Download,
   ChevronDown,
   Search,
+  Trash2,
   X,
   Pencil,
   Save,
@@ -137,6 +139,18 @@ export default function DailyLogsPage() {
   function startEditingLog(log) {
     if (!canEdit) return;
     const touchedIds = Array.isArray(log.projects_touched) ? log.projects_touched : [];
+    const normalizedOffChat = (Array.isArray(log.off_chat_tasks) ? log.off_chat_tasks : []).map(
+      (item, idx) => ({
+        _key: `${log.id}-${idx}-${item?.task_id || idx}`,
+        task_id: item?.task_id || null,
+        project_id: item?.project_id || '',
+        project_name:
+          item?.project_name || (item?.project_id ? projectMap.get(item.project_id) || '' : ''),
+        description: typeof item === 'string' ? item : item?.description || '',
+        source_space: item?.source_space || null,
+        added_at: item?.added_at || item?.addedAt || null,
+      })
+    );
     setEditingLogId(log.id);
     setEditError('');
     setEditDraft({
@@ -144,6 +158,7 @@ export default function DailyLogsPage() {
       tests_ran_count: String(log.tests_ran_count ?? 0),
       projects_worked_count: String(log.projects_worked_count ?? touchedIds.length ?? 0),
       spec_files_generated_count: String(log.spec_files_generated_count ?? 0),
+      off_chat_tasks: normalizedOffChat,
       blockers: log.blockers || '',
       next_day_plan: log.next_day_plan || '',
     });
@@ -152,6 +167,76 @@ export default function DailyLogsPage() {
       next.add(log.id);
       return next;
     });
+  }
+
+  function updateEditOffChatRow(rowKey, patch) {
+    setEditDraft((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        off_chat_tasks: prev.off_chat_tasks.map((row) =>
+          row._key === rowKey ? { ...row, ...patch } : row
+        ),
+      };
+    });
+  }
+
+  function removeEditOffChatRow(rowKey) {
+    setEditDraft((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        off_chat_tasks: prev.off_chat_tasks.filter((row) => row._key !== rowKey),
+      };
+    });
+  }
+
+  function addEditOffChatRow() {
+    setEditDraft((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        off_chat_tasks: [
+          ...prev.off_chat_tasks,
+          {
+            _key: `new-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            task_id: null,
+            project_id: '',
+            project_name: '',
+            description: '',
+            source_space: null,
+            added_at: new Date().toISOString(),
+          },
+        ],
+      };
+    });
+  }
+
+  function getDuplicateOffChatKeys(rows) {
+    const seenTaskIds = new Map();
+    const seenDescs = new Map();
+    const dupKeys = new Set();
+
+    for (const row of rows || []) {
+      if (row.task_id) {
+        if (seenTaskIds.has(row.task_id)) {
+          dupKeys.add(row._key);
+          dupKeys.add(seenTaskIds.get(row.task_id));
+        } else {
+          seenTaskIds.set(row.task_id, row._key);
+        }
+      }
+      const normDesc = String(row.description || '').trim().toLowerCase();
+      if (normDesc) {
+        if (seenDescs.has(normDesc)) {
+          dupKeys.add(row._key);
+          dupKeys.add(seenDescs.get(normDesc));
+        } else {
+          seenDescs.set(normDesc, row._key);
+        }
+      }
+    }
+    return dupKeys;
   }
 
   function cancelEditingLog() {
@@ -165,6 +250,23 @@ export default function DailyLogsPage() {
     setSavingEdit(true);
     setEditError('');
 
+    const cleanedOffChat = (editDraft.off_chat_tasks || [])
+      .map((row) => {
+        const desc = String(row.description || '').trim();
+        if (!desc) return null;
+        const projId = row.project_id || null;
+        const projName = projId ? projectMap.get(projId) || row.project_name || '' : '';
+        return {
+          ...(row.task_id ? { task_id: row.task_id } : {}),
+          project_id: projId,
+          project_name: projName,
+          description: desc,
+          ...(row.source_space ? { source_space: row.source_space } : {}),
+          added_at: row.added_at || new Date().toISOString(),
+        };
+      })
+      .filter(Boolean);
+
     const payload = {
       summary: editDraft.summary.trim(),
       tests_ran_count: Math.max(0, Number.parseInt(editDraft.tests_ran_count, 10) || 0),
@@ -173,6 +275,7 @@ export default function DailyLogsPage() {
         0,
         Number.parseInt(editDraft.spec_files_generated_count, 10) || 0
       ),
+      off_chat_tasks: cleanedOffChat,
       blockers: (editDraft.blockers || '').trim(),
       next_day_plan: (editDraft.next_day_plan || '').trim(),
     };
@@ -210,7 +313,7 @@ export default function DailyLogsPage() {
       '',
       `## Auto-Captured QC Metrics`,
       `- Number of Tests Ran: ${log.tests_ran_count ?? 0}`,
-      `- Number of Projects Worked On: ${log.projects_worked_count || (Array.isArray(log.projects_touched) ? log.projects_touched.length : 0)}`,
+      `- Number of Projects Worked On: ${log.projects_worked_count ?? (Array.isArray(log.projects_touched) ? log.projects_touched.length : 0)}`,
       `- Number of Test Case Spec Files Generated: ${log.spec_files_generated_count ?? 0}`,
       '',
       `## Off-Chat Tasks`,
@@ -239,7 +342,7 @@ export default function DailyLogsPage() {
     setSavingTask(true);
     setTaskError('');
 
-    const today = new Date().toISOString().slice(0, 10);
+    const today = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
     const existing = (logs || []).find((l) => l.log_date === today);
     const prevTasks = Array.isArray(existing?.off_chat_tasks) ? existing.off_chat_tasks : [];
     const projName = taskProjectId ? projectMap.get(taskProjectId) || '' : '';
@@ -554,7 +657,7 @@ export default function DailyLogsPage() {
                                     className="w-28 px-2.5 py-1 rounded-lg border border-outline-strong bg-surface text-sm font-semibold tabular-nums focus:border-primary-hover focus:outline-none"
                                   />
                                 ) : (
-                                  log.projects_worked_count || touchedIds.length || 0
+                                  log.projects_worked_count ?? touchedIds.length ?? 0
                                 )}
                               </td>
                             </tr>
@@ -587,25 +690,112 @@ export default function DailyLogsPage() {
                       </div>
                     </div>
 
-                    {offChat.length > 0 && (
-                      <div>
-                        <h3 className="text-sm font-semibold text-on-surface mb-2">
-                          Off-Chat Tasks &amp; Ad-Hoc Verifications
-                        </h3>
-                        <ul className="list-disc pl-5 text-sm text-on-surface-variant space-y-1">
-                          {offChat.map((t, i) => (
-                            <li key={i}>
-                              {t.project_name && (
-                                <span className="font-semibold text-on-surface">
-                                  [{t.project_name}]{' '}
-                                </span>
+                    {(isEditing || offChat.length > 0) && (() => {
+                      const dupKeys = isEditing
+                        ? getDuplicateOffChatKeys(editDraft.off_chat_tasks)
+                        : new Set();
+                      return (
+                        <div>
+                          <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                            <h3 className="text-sm font-semibold text-on-surface">
+                              Off-Chat Tasks &amp; Ad-Hoc Verifications
+                            </h3>
+                            {isEditing && (
+                              <button
+                                type="button"
+                                onClick={addEditOffChatRow}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-surface-variant hover:bg-outline text-xs font-semibold text-on-surface cursor-pointer"
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                                Add Task
+                              </button>
+                            )}
+                          </div>
+
+                          {isEditing ? (
+                            <div className="flex flex-col gap-2">
+                              {dupKeys.size > 0 && (
+                                <div className="flex items-center gap-2 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900">
+                                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+                                  <span>
+                                    Duplicate task detected (matching task ID or identical
+                                    description). Remove duplicates before saving.
+                                  </span>
+                                </div>
                               )}
-                              {t.description || String(t)}
-                            </li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
+
+                              {editDraft.off_chat_tasks.length === 0 ? (
+                                <p className="text-xs text-muted italic py-2">
+                                  No off-chat tasks recorded. Click &ldquo;Add Task&rdquo; to add
+                                  one manually.
+                                </p>
+                              ) : (
+                                editDraft.off_chat_tasks.map((row) => {
+                                  const isDup = dupKeys.has(row._key);
+                                  return (
+                                    <div
+                                      key={row._key}
+                                      className={`flex flex-col sm:flex-row sm:items-center gap-2 p-2.5 rounded-xl border ${
+                                        isDup
+                                          ? 'bg-amber-50/70 border-amber-300'
+                                          : 'bg-surface border-outline'
+                                      }`}
+                                    >
+                                      <CustomSelect
+                                        size="sm"
+                                        ariaLabel="Off-chat task project"
+                                        value={row.project_id}
+                                        onChange={(val) =>
+                                          updateEditOffChatRow(row._key, {
+                                            project_id: val,
+                                            project_name: val ? projectMap.get(val) || '' : '',
+                                          })
+                                        }
+                                        options={taskProjectOptions}
+                                        className="sm:w-[190px] shrink-0"
+                                      />
+                                      <input
+                                        type="text"
+                                        value={row.description}
+                                        onChange={(e) =>
+                                          updateEditOffChatRow(row._key, {
+                                            description: e.target.value,
+                                          })
+                                        }
+                                        placeholder="Describe the off-chat task or verification..."
+                                        className="flex-1 min-w-0 px-3 py-1.5 rounded-lg border border-outline-strong bg-surface-container text-sm text-on-surface focus:border-primary-hover focus:outline-none"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => removeEditOffChatRow(row._key)}
+                                        title="Remove task row"
+                                        aria-label="Remove task row"
+                                        className="self-end sm:self-center p-1.5 rounded-lg border border-outline hover:bg-error-tint hover:text-error hover:border-error/30 text-on-surface-variant shrink-0 cursor-pointer"
+                                      >
+                                        <Trash2 className="w-4 h-4" />
+                                      </button>
+                                    </div>
+                                  );
+                                })
+                              )}
+                            </div>
+                          ) : (
+                            <ul className="list-disc pl-5 text-sm text-on-surface-variant space-y-1">
+                              {offChat.map((t, i) => (
+                                <li key={t?.task_id || i}>
+                                  {t.project_name && (
+                                    <span className="font-semibold text-on-surface">
+                                      [{t.project_name}]{' '}
+                                    </span>
+                                  )}
+                                  {t.description || String(t)}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {(isEditing || log.blockers || log.next_day_plan) && (
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
