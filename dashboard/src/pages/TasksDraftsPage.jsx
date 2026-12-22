@@ -89,7 +89,8 @@ const KANBAN_COLUMNS = [
   },
   {
     key: 'On Hold / Waiting for Data',
-    label: 'On Hold / Waiting for Data',
+    label: 'On Hold',
+    fullLabel: 'On Hold / Waiting for Data',
     dotClass: 'bg-amber-600',
     countClass: 'bg-amber-50 border border-amber-200 text-amber-800',
   },
@@ -122,11 +123,15 @@ const STATUS_BADGE_STYLES = {
   Done: 'bg-success/15 text-success border border-success/30',
 };
 
+const STATUS_SHORT_LABELS = {
+  'On Hold / Waiting for Data': 'On Hold',
+};
+
 const PRIORITY_BADGE_STYLES = {
   Critical: 'bg-error text-white',
-  High: 'bg-primary-tint text-on-surface border border-primary/50',
-  Medium: 'bg-info text-white',
-  Low: 'bg-surface-variant text-on-surface-variant border border-outline',
+  High: 'bg-amber-100 text-amber-900 border border-amber-300',
+  Medium: 'bg-surface-variant text-on-surface-variant border border-outline',
+  Low: 'bg-surface text-muted border border-outline',
 };
 
 const VIEW_MODE_STORAGE_KEY = 'qc-hub:tasks-view-mode';
@@ -187,6 +192,15 @@ function formatSessionTimestamp(iso) {
     hour12: true,
     timeZone: 'Asia/Kolkata',
   });
+}
+
+function cleanNoteSnippet(text) {
+  if (!text) return '';
+  return String(text)
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[\s\-–—:|·,]+/, '')
+    .trim();
 }
 
 const STATUS_DOT_CLASSES = {
@@ -252,6 +266,7 @@ function StatusChipDropdown({ value, options, onChange, disabled = false, ariaLa
   }, [open]);
 
   const badgeStyle = STATUS_BADGE_STYLES[value] || STATUS_BADGE_STYLES['To Do'];
+  const chipLabel = STATUS_SHORT_LABELS[value] || value;
 
   return (
     <>
@@ -262,10 +277,11 @@ function StatusChipDropdown({ value, options, onChange, disabled = false, ariaLa
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-label={ariaLabel}
+        title={value}
         onClick={() => setOpen((v) => !v)}
         className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold whitespace-nowrap cursor-pointer transition-opacity disabled:opacity-50 ${badgeStyle}`}
       >
-        <span>{value}</span>
+        <span>{chipLabel}</span>
         <ChevronDown
           className={`w-3 h-3 shrink-0 transition-transform duration-150 ${
             open ? 'rotate-180' : ''
@@ -1308,24 +1324,6 @@ export default function TasksDraftsPage() {
 
           <button
             type="button"
-            onClick={handleRefreshAll}
-            disabled={refreshing}
-            title="Refresh drafts and tasks"
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-surface-container border border-outline hover:border-outline-strong text-on-surface-variant text-[13px] font-medium tabular-nums cursor-pointer transition-colors disabled:opacity-60"
-          >
-            {refreshing ? (
-              <RefreshCw className="w-4 h-4 animate-spin" aria-hidden="true" />
-            ) : (
-              <History className="w-4 h-4" aria-hidden="true" />
-            )}
-            <span className="hidden sm:inline">Last Reviewed</span>
-            {latestReviewedDisplay && (
-              <span className="hidden md:inline">at {latestReviewedDisplay}</span>
-            )}
-          </button>
-
-          <button
-            type="button"
             onClick={() => {
               setNewTaskError('');
               setNewTaskModalOpen(true);
@@ -1410,9 +1408,30 @@ export default function TasksDraftsPage() {
             })}
           </div>
 
-          <div className="pb-2.5 flex items-center gap-1.5 text-on-surface-variant text-[13px]">
-            <Sparkles className="w-4 h-4 text-success shrink-0" aria-hidden="true" />
-            <span>Done tasks auto-log to Daily Logs</span>
+          <div className="pb-2.5 flex flex-wrap items-center gap-3 text-on-surface-variant text-xs">
+            <button
+              type="button"
+              onClick={handleRefreshAll}
+              disabled={refreshing}
+              title="Refresh drafts and tasks"
+              className="inline-flex items-center gap-1.5 text-muted hover:text-on-surface tabular-nums cursor-pointer transition-colors disabled:opacity-60"
+            >
+              {refreshing ? (
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <History className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+              <span>
+                Last Reviewed{latestReviewedDisplay ? ` at ${latestReviewedDisplay}` : ''}
+              </span>
+            </button>
+            <span className="text-outline-strong" aria-hidden="true">
+              ·
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 text-success shrink-0" aria-hidden="true" />
+              <span>Done tasks auto-log to Daily Logs</span>
+            </span>
           </div>
         </div>
 
@@ -1527,7 +1546,10 @@ export default function TasksDraftsPage() {
                             className={`w-2.5 h-2.5 rounded-full inline-block shrink-0 ${col.dotClass}`}
                             aria-hidden="true"
                           />
-                          <h2 className="font-headline text-sm font-bold text-on-surface truncate">
+                          <h2
+                            title={col.fullLabel || col.label}
+                            className="font-headline text-sm font-bold text-on-surface truncate"
+                          >
                             {col.label}
                           </h2>
                         </div>
@@ -1567,6 +1589,7 @@ export default function TasksDraftsPage() {
                             const isReopenedAfterLog = isLogged && task.status !== 'Done';
                             const projName = task.project_id ? projectMap.get(task.project_id) : '';
                             const safeUrl = sanitizeExternalUrl(task.source_url);
+                            const notePreview = cleanNoteSnippet(task.notes);
                             const priorityStyle =
                               PRIORITY_BADGE_STYLES[task.priority] || PRIORITY_BADGE_STYLES.Medium;
 
@@ -1584,10 +1607,8 @@ export default function TasksDraftsPage() {
                                   isDragging ? 'opacity-50 scale-[0.98]' : ''
                                 } ${
                                   isRunning
-                                    ? 'border-2 border-primary ring-2 ring-primary/30'
-                                    : task.status === 'In Progress'
-                                      ? 'border border-primary/60 ring-1 ring-primary/25'
-                                      : 'border border-outline hover:border-outline-strong'
+                                    ? 'border-2 border-primary ring-2 ring-primary/25'
+                                    : 'border border-outline hover:border-outline-strong'
                                 }`}
                               >
                                 <div className="flex items-center justify-between gap-2">
@@ -1622,9 +1643,9 @@ export default function TasksDraftsPage() {
                                   >
                                     {task.title}
                                   </h3>
-                                  {task.notes && (
+                                  {notePreview && (
                                     <p className="text-xs text-muted mt-1 line-clamp-2 whitespace-pre-wrap">
-                                      {task.notes}
+                                      {notePreview}
                                     </p>
                                   )}
                                 </div>
@@ -1751,6 +1772,7 @@ export default function TasksDraftsPage() {
                         const isLogged = Boolean(task.logged_to_daily_log_date);
                         const projName = task.project_id ? projectMap.get(task.project_id) : '';
                         const safeUrl = sanitizeExternalUrl(task.source_url);
+                        const notePreview = cleanNoteSnippet(task.notes);
                         const priorityStyle =
                           PRIORITY_BADGE_STYLES[task.priority] || PRIORITY_BADGE_STYLES.Medium;
 
@@ -1761,19 +1783,25 @@ export default function TasksDraftsPage() {
                               isRunning ? 'bg-primary-tint' : 'hover:bg-surface'
                             }`}
                           >
-                            <td className="py-3 px-4 min-w-[260px]">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() => openTaskDetailModal(task)}
-                                  className={`text-left text-sm font-semibold hover:underline cursor-pointer ${
-                                    task.status === 'Done'
-                                      ? 'line-through text-muted'
-                                      : 'text-on-surface'
-                                  }`}
-                                >
-                                  {task.title}
-                                </button>
+                            <td className="py-3 px-4 min-w-[260px] max-w-[440px]">
+                              <button
+                                type="button"
+                                onClick={() => openTaskDetailModal(task)}
+                                title={task.title}
+                                className={`block max-w-full text-left text-sm font-semibold hover:underline cursor-pointer line-clamp-1 ${
+                                  task.status === 'Done'
+                                    ? 'line-through text-muted'
+                                    : 'text-on-surface'
+                                }`}
+                              >
+                                {task.title}
+                              </button>
+                              {notePreview && (
+                                <p className="text-xs text-muted mt-0.5 line-clamp-1">
+                                  {notePreview}
+                                </p>
+                              )}
+                              <div className="flex flex-wrap items-center gap-1.5 mt-1 text-[11px] text-muted">
                                 <span
                                   className={`px-1.5 py-0.5 rounded text-[10px] font-semibold whitespace-nowrap ${priorityStyle}`}
                                 >
@@ -1785,13 +1813,6 @@ export default function TasksDraftsPage() {
                                     Logged to Daily Log
                                   </span>
                                 )}
-                              </div>
-                              {task.notes && (
-                                <p className="text-xs text-muted mt-0.5 line-clamp-1">
-                                  {task.notes}
-                                </p>
-                              )}
-                              <div className="flex items-center gap-2 mt-1 text-[11px] text-muted">
                                 <span>
                                   {task.source_space_name
                                     ? `Google Chat · ${task.source_space_name}`
