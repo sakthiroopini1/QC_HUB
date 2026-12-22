@@ -5,6 +5,7 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  Clock,
   ExternalLink,
   GripVertical,
   History,
@@ -13,11 +14,13 @@ import {
   Lock,
   MessageSquare,
   Pencil,
+  Play,
   Plus,
   RefreshCw,
   Save,
   Search,
   Sparkles,
+  Square,
   Trash2,
   Undo2,
   X,
@@ -155,6 +158,35 @@ function formatTimePill(isoOrDate) {
 
 function getTodayIstDateString() {
   return new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+function formatDurationHM(totalSeconds) {
+  const safe = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  return `${h}h ${String(m).padStart(2, '0')}m`;
+}
+
+function formatClockHMS(totalSeconds) {
+  const safe = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  const s = safe % 60;
+  return [h, m, s].map((v) => String(v).padStart(2, '0')).join(':');
+}
+
+function formatSessionTimestamp(iso) {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+    timeZone: 'Asia/Kolkata',
+  });
 }
 
 const STATUS_DOT_CLASSES = {
@@ -329,6 +361,19 @@ export default function TasksDraftsPage() {
   const [savingDetail, setSavingDetail] = useState(false);
   const [detailError, setDetailError] = useState('');
 
+  // Time Tracking state
+  const [activeTimer, setActiveTimer] = useState(null);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [timerBusy, setTimerBusy] = useState(false);
+  const [detailTimeLogs, setDetailTimeLogs] = useState([]);
+  const [detailTimeLoading, setDetailTimeLoading] = useState(false);
+  const [manualHours, setManualHours] = useState('0');
+  const [manualMinutes, setManualMinutes] = useState('30');
+  const [manualNote, setManualNote] = useState('');
+  const [savingManualTime, setSavingManualTime] = useState(false);
+  const [deletingTimeLogId, setDeletingTimeLogId] = useState(null);
+  const [timeEntryError, setTimeEntryError] = useState('');
+
   // Busy / delete confirmation state
   const [busyTaskId, setBusyTaskId] = useState(null);
   const [confirmDeleteTaskId, setConfirmDeleteTaskId] = useState(null);
@@ -355,6 +400,16 @@ export default function TasksDraftsPage() {
     }, 3500);
     return () => window.clearTimeout(timerId);
   }, [actionNotice]);
+
+  // Live 1-second tick only while a timer is actively running
+  useEffect(() => {
+    if (!activeTimer) return undefined;
+    setNowTick(Date.now());
+    const intervalId = window.setInterval(() => {
+      setNowTick(Date.now());
+    }, 1000);
+    return () => window.clearInterval(intervalId);
+  }, [activeTimer]);
 
   function handleSetViewMode(nextMode) {
     setViewMode(nextMode);
@@ -410,7 +465,7 @@ export default function TasksDraftsPage() {
       const { data, error } = await supabase
         .from('qc_tasks')
         .select(
-          'id, project_id, source_draft_id, title, notes, source_space_name, source_url, sender_name, priority, status, due_date, completed_at, logged_to_daily_log_id, logged_to_daily_log_date, created_at, updated_at'
+          'id, project_id, source_draft_id, title, notes, source_space_name, source_url, sender_name, priority, status, due_date, completed_at, logged_to_daily_log_id, logged_to_daily_log_date, total_time_seconds, created_at, updated_at'
         )
         .order('created_at', { ascending: false })
         .limit(150);
@@ -420,6 +475,276 @@ export default function TasksDraftsPage() {
     [],
     canManage
   );
+
+  // Refresh-safe lookup for any actively running timer belonging to the signed-in user
+  const { refetch: refetchActiveTimer } = useDedupedQuery(
+    profile?.id ? `tasks:active_timer:${profile.id}` : 'tasks:active_timer:none',
+    async () => {
+      if (!profile?.id) return null;
+      const { data, error } = await supabase
+        .from('qc_task_time_logs')
+        .select(
+          'id, task_id, owner_user_id, started_at, ended_at, duration_seconds, entry_type, note, created_at'
+        )
+        .eq('owner_user_id', profile.id)
+        .is('ended_at', null)
+        .order('started_at', { ascending: false })
+        .limit(1);
+      if (error) throw error;
+      const running = Array.isArray(data) && data.length > 0 ? data[0] : null;
+      setActiveTimer(running);
+      return running;
+    },
+    [profile?.id],
+    Boolean(canManage && profile?.id)
+  );
+
+  const activeElapsedSeconds = useMemo(() => {
+    if (!activeTimer?.started_at) return 0;
+    const startedMs = Date.parse(activeTimer.started_at);
+    if (Number.isNaN(startedMs)) return 0;
+    return Math.max(0, Math.floor((nowTick - startedMs) / 1000));
+  }, [activeTimer, nowTick]);
+
+  const activeTimerTask = useMemo(
+    () => (activeTimer ? (tasks || []).find((t) => t.id === activeTimer.task_id) || null : null),
+    [activeTimer, tasks]
+  );
+
+  function getTaskDisplaySeconds(task) {
+    const base = Math.max(0, Number(task?.total_time_seconds) || 0);
+    if (activeTimer && activeTimer.task_id === task?.id) {
+      return base + activeElapsedSeconds;
+    }
+    return base;
+  }
+
+  async function loadTaskTimeLogs(taskId) {
+    if (!taskId) {
+      setDetailTimeLogs([]);
+      return;
+    }
+    setDetailTimeLoading(true);
+    setTimeEntryError('');
+    try {
+      const { data, error } = await supabase
+        .from('qc_task_time_logs')
+        .select(
+          'id, task_id, owner_user_id, started_at, ended_at, duration_seconds, entry_type, note, created_at'
+        )
+        .eq('task_id', taskId)
+        .order('created_at', { ascending: false })
+        .limit(100);
+      if (error) throw error;
+      setDetailTimeLogs(data || []);
+    } catch (err) {
+      setTimeEntryError(
+        getFriendlyErrorMessage(err, "Couldn't load time history for this task.")
+      );
+    } finally {
+      setDetailTimeLoading(false);
+    }
+  }
+
+  async function recalculateTaskTotalSeconds(taskId) {
+    const { data, error } = await supabase
+      .from('qc_task_time_logs')
+      .select('duration_seconds')
+      .eq('task_id', taskId)
+      .not('ended_at', 'is', null);
+    if (error) throw error;
+
+    const totalSeconds = (data || []).reduce(
+      (sum, row) => sum + Math.max(0, Number(row.duration_seconds) || 0),
+      0
+    );
+
+    const { error: updErr } = await supabase
+      .from('qc_tasks')
+      .update({ total_time_seconds: totalSeconds })
+      .eq('id', taskId);
+    if (updErr) throw updErr;
+
+    setTasks((current) =>
+      Array.isArray(current)
+        ? current.map((item) =>
+            item.id === taskId ? { ...item, total_time_seconds: totalSeconds } : item
+          )
+        : current
+    );
+
+    return totalSeconds;
+  }
+
+  async function stopRunningTimer(timerToStop, { silent = false } = {}) {
+    if (!timerToStop?.id) return 0;
+    const endedAtIso = new Date().toISOString();
+    const startedMs = Date.parse(timerToStop.started_at);
+    const elapsedSeconds = Number.isNaN(startedMs)
+      ? 0
+      : Math.max(1, Math.floor((Date.now() - startedMs) / 1000));
+
+    const { error: stopErr } = await supabase
+      .from('qc_task_time_logs')
+      .update({
+        ended_at: endedAtIso,
+        duration_seconds: elapsedSeconds,
+      })
+      .eq('id', timerToStop.id);
+    if (stopErr) throw stopErr;
+
+    setActiveTimer((prev) => (prev?.id === timerToStop.id ? null : prev));
+    await recalculateTaskTotalSeconds(timerToStop.task_id);
+
+    if (detailTaskId === timerToStop.task_id) {
+      await loadTaskTimeLogs(timerToStop.task_id);
+    }
+
+    if (!silent) {
+      const targetTask = (tasks || []).find((t) => t.id === timerToStop.task_id);
+      const label = targetTask?.title ? `"${targetTask.title}"` : 'task';
+      setActionNotice(`Stopped timer on ${label} (+${formatDurationHM(elapsedSeconds)}).`);
+    }
+
+    return elapsedSeconds;
+  }
+
+  async function handleStopActiveTimer() {
+    if (!activeTimer || timerBusy) return;
+    setTimerBusy(true);
+    setActionError('');
+    setTimeEntryError('');
+    try {
+      await stopRunningTimer(activeTimer);
+    } catch (err) {
+      setActionError(
+        getFriendlyErrorMessage(err, "Couldn't stop the timer right now. Please try again.")
+      );
+    } finally {
+      setTimerBusy(false);
+    }
+  }
+
+  async function handleToggleTimer(task) {
+    if (!canManage || !profile?.id || !task?.id || timerBusy) return;
+    setTimerBusy(true);
+    setActionError('');
+    setTimeEntryError('');
+
+    try {
+      // Clicking Stop on the currently running task
+      if (activeTimer && activeTimer.task_id === task.id) {
+        await stopRunningTimer(activeTimer);
+        return;
+      }
+
+      // Single active timer rule: stop any previously running timer first
+      if (activeTimer) {
+        await stopRunningTimer(activeTimer, { silent: true });
+      }
+
+      const startedAtIso = new Date().toISOString();
+      const { data: createdLog, error: insErr } = await supabase
+        .from('qc_task_time_logs')
+        .insert({
+          task_id: task.id,
+          owner_user_id: profile.id,
+          started_at: startedAtIso,
+          ended_at: null,
+          duration_seconds: 0,
+          entry_type: 'timer',
+          note: '',
+        })
+        .select(
+          'id, task_id, owner_user_id, started_at, ended_at, duration_seconds, entry_type, note, created_at'
+        )
+        .single();
+      if (insErr) throw insErr;
+
+      setActiveTimer(createdLog);
+      setNowTick(Date.now());
+      if (detailTaskId === task.id) {
+        await loadTaskTimeLogs(task.id);
+      }
+      setActionNotice(`Started timer for "${task.title}".`);
+    } catch (err) {
+      setActionError(
+        getFriendlyErrorMessage(err, "Couldn't update the timer right now. Please try again.")
+      );
+    } finally {
+      setTimerBusy(false);
+    }
+  }
+
+  async function handleAddManualTime() {
+    if (!canManage || !profile?.id || !detailTask?.id || savingManualTime) return;
+    const h = Math.max(0, Number.parseInt(manualHours, 10) || 0);
+    const m = Math.max(0, Number.parseInt(manualMinutes, 10) || 0);
+    const durationSeconds = h * 3600 + m * 60;
+    if (durationSeconds <= 0) {
+      setTimeEntryError('Please enter at least 1 minute to log time.');
+      return;
+    }
+
+    setSavingManualTime(true);
+    setTimeEntryError('');
+    setActionError('');
+
+    try {
+      const nowIso = new Date().toISOString();
+      const { error: insErr } = await supabase.from('qc_task_time_logs').insert({
+        task_id: detailTask.id,
+        owner_user_id: profile.id,
+        started_at: nowIso,
+        ended_at: nowIso,
+        duration_seconds: durationSeconds,
+        entry_type: 'manual',
+        note: manualNote.trim(),
+      });
+      if (insErr) throw insErr;
+
+      await recalculateTaskTotalSeconds(detailTask.id);
+      await loadTaskTimeLogs(detailTask.id);
+      setManualHours('0');
+      setManualMinutes('30');
+      setManualNote('');
+      setActionNotice(`Added ${formatDurationHM(durationSeconds)} to "${detailTask.title}".`);
+    } catch (err) {
+      setTimeEntryError(
+        getFriendlyErrorMessage(err, "Couldn't add manual time right now. Please try again.")
+      );
+    } finally {
+      setSavingManualTime(false);
+    }
+  }
+
+  async function handleDeleteTimeLog(entry) {
+    if (!canManage || !entry?.id || !detailTask?.id || deletingTimeLogId) return;
+    setDeletingTimeLogId(entry.id);
+    setTimeEntryError('');
+
+    try {
+      const { error: delErr } = await supabase
+        .from('qc_task_time_logs')
+        .delete()
+        .eq('id', entry.id);
+      if (delErr) throw delErr;
+
+      if (activeTimer?.id === entry.id) {
+        setActiveTimer(null);
+      }
+
+      await recalculateTaskTotalSeconds(detailTask.id);
+      await loadTaskTimeLogs(detailTask.id);
+      setActionNotice('Removed time entry.');
+    } catch (err) {
+      setTimeEntryError(
+        getFriendlyErrorMessage(err, "Couldn't remove this time entry. Please try again.")
+      );
+    } finally {
+      setDeletingTimeLogId(null);
+    }
+  }
 
   const showDraftsLoading = useDelayedLoading(draftsLoading);
   const showTasksLoading = useDelayedLoading(tasksLoading);
@@ -686,6 +1011,11 @@ export default function TasksDraftsPage() {
 
     try {
       if (nextStatus === 'Done') {
+        // Auto-stop running timer on this task before completing
+        if (activeTimer && activeTimer.task_id === task.id) {
+          await stopRunningTimer(activeTimer, { silent: true });
+        }
+
         const { data: completedTask, error } = await supabase.rpc('complete_qc_task', {
           p_task_id: task.id,
         });
@@ -787,7 +1117,11 @@ export default function TasksDraftsPage() {
     if (!task?.id) return;
     setDetailTaskId(task.id);
     setDetailError('');
+    setTimeEntryError('');
     setConfirmDeleteTaskId(null);
+    setManualHours('0');
+    setManualMinutes('30');
+    setManualNote('');
     setDetailForm({
       title: task.title || '',
       projectId: task.project_id || '',
@@ -795,6 +1129,7 @@ export default function TasksDraftsPage() {
       status: task.status || 'To Do',
       notes: task.notes || '',
     });
+    loadTaskTimeLogs(task.id);
   }
 
   function closeTaskDetailModal() {
@@ -802,6 +1137,8 @@ export default function TasksDraftsPage() {
     setDetailTaskId(null);
     setDetailForm(null);
     setDetailError('');
+    setDetailTimeLogs([]);
+    setTimeEntryError('');
   }
 
   const detailTask = useMemo(
@@ -847,6 +1184,10 @@ export default function TasksDraftsPage() {
 
       let notice = 'Saved task changes.';
       if (statusChanged && nextStatus === 'Done') {
+        if (activeTimer && activeTimer.task_id === detailTask.id) {
+          await stopRunningTimer(activeTimer, { silent: true });
+        }
+
         const { data: completedTask, error: rpcErr } = await supabase.rpc('complete_qc_task', {
           p_task_id: detailTask.id,
         });
@@ -882,6 +1223,9 @@ export default function TasksDraftsPage() {
       const { error } = await supabase.from('qc_tasks').delete().eq('id', task.id);
       if (error) throw error;
 
+      if (activeTimer?.task_id === task.id) {
+        setActiveTimer(null);
+      }
       setConfirmDeleteTaskId(null);
       if (detailTaskId === task.id) {
         setDetailTaskId(null);
@@ -902,7 +1246,7 @@ export default function TasksDraftsPage() {
     setRefreshing(true);
     setActionError('');
     try {
-      await Promise.all([refetchDrafts(), refetchTasks()]);
+      await Promise.all([refetchDrafts(), refetchTasks(), refetchActiveTimer()]);
       setLastReviewedAt(new Date());
       notifyDraftCountChanged();
     } finally {
@@ -930,7 +1274,38 @@ export default function TasksDraftsPage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {/* Floating Live Timer Pill (Visible only when a timer is actively running) */}
+          {activeTimer && (
+            <div className="inline-flex items-center gap-2 pl-3 pr-2 py-1.5 rounded-full bg-primary-tint border border-primary text-on-surface shadow-[0_1px_2px_rgba(17,24,39,0.06)]">
+              <span
+                className="w-2 h-2 rounded-full bg-success animate-pulse shrink-0"
+                aria-hidden="true"
+              />
+              <button
+                type="button"
+                onClick={() => activeTimerTask && openTaskDetailModal(activeTimerTask)}
+                title={activeTimerTask?.title || 'Active timer task'}
+                className="text-[13px] font-medium text-on-surface max-w-[155px] truncate hover:underline cursor-pointer"
+              >
+                {activeTimerTask?.title || 'Tracking task…'}
+              </button>
+              <span className="font-mono text-xs font-medium text-on-surface tabular-nums px-1.5 py-0.5 rounded bg-surface-container border border-outline">
+                {formatClockHMS(activeElapsedSeconds)}
+              </span>
+              <button
+                type="button"
+                disabled={timerBusy}
+                onClick={handleStopActiveTimer}
+                title="Stop active timer"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-error text-white hover:opacity-90 text-[11px] font-semibold disabled:opacity-50 cursor-pointer transition-opacity"
+              >
+                <Square className="w-2.5 h-2.5 fill-current" aria-hidden="true" />
+                <span>Stop</span>
+              </button>
+            </div>
+          )}
+
           <button
             type="button"
             onClick={handleRefreshAll}
@@ -1187,6 +1562,7 @@ export default function TasksDraftsPage() {
                           col.tasks.map((task) => {
                             const isBusy = busyTaskId === task.id;
                             const isDragging = draggedTaskId === task.id;
+                            const isRunning = activeTimer?.task_id === task.id;
                             const isLogged = Boolean(task.logged_to_daily_log_date);
                             const isReopenedAfterLog = isLogged && task.status !== 'Done';
                             const projName = task.project_id ? projectMap.get(task.project_id) : '';
@@ -1204,12 +1580,14 @@ export default function TasksDraftsPage() {
                                   if (wasDraggingRef.current) return;
                                   openTaskDetailModal(task);
                                 }}
-                                className={`bg-surface-container border rounded-xl p-3.5 flex flex-col gap-2.5 shadow-[0_1px_2px_rgba(17,24,39,0.03)] transition-all cursor-pointer ${
+                                className={`bg-surface-container rounded-xl p-3.5 flex flex-col gap-2.5 shadow-[0_1px_2px_rgba(17,24,39,0.03)] transition-all cursor-pointer ${
                                   isDragging ? 'opacity-50 scale-[0.98]' : ''
                                 } ${
-                                  task.status === 'In Progress'
-                                    ? 'border-primary/60 ring-1 ring-primary/25'
-                                    : 'border-outline hover:border-outline-strong'
+                                  isRunning
+                                    ? 'border-2 border-primary ring-2 ring-primary/30'
+                                    : task.status === 'In Progress'
+                                      ? 'border border-primary/60 ring-1 ring-primary/25'
+                                      : 'border border-outline hover:border-outline-strong'
                                 }`}
                               >
                                 <div className="flex items-center justify-between gap-2">
@@ -1264,16 +1642,41 @@ export default function TasksDraftsPage() {
                                   </p>
                                 )}
 
-                                <div className="pt-2.5 border-t border-outline flex items-center justify-between gap-2">
-                                  <span className="text-[11px] text-muted truncate">
-                                    {task.source_space_name
-                                      ? `Google Chat · ${task.source_space_name}`
-                                      : 'Manual Task'}
-                                  </span>
-                                  <div
-                                    className="flex items-center gap-1 shrink-0"
-                                    onClick={(e) => e.stopPropagation()}
-                                  >
+                                <div
+                                  className="pt-2.5 border-t border-outline flex items-center justify-between gap-2"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <div className="inline-flex items-center gap-1.5 min-w-0">
+                                    <button
+                                      type="button"
+                                      disabled={timerBusy || isBusy}
+                                      onClick={() => handleToggleTimer(task)}
+                                      title={isRunning ? 'Stop timer' : 'Start timer'}
+                                      aria-label={isRunning ? 'Stop timer' : 'Start timer'}
+                                      className={`w-6 h-6 rounded-full flex items-center justify-center shrink-0 transition-colors cursor-pointer disabled:opacity-50 ${
+                                        isRunning
+                                          ? 'bg-error text-white hover:opacity-90'
+                                          : 'bg-surface-variant hover:bg-primary text-on-surface'
+                                      }`}
+                                    >
+                                      {isRunning ? (
+                                        <Square className="w-2.5 h-2.5 fill-current" aria-hidden="true" />
+                                      ) : (
+                                        <Play className="w-3 h-3 fill-current ml-0.5" aria-hidden="true" />
+                                      )}
+                                    </button>
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-surface border border-outline font-mono text-[11px] font-medium tabular-nums text-on-surface whitespace-nowrap">
+                                      {isRunning && (
+                                        <span
+                                          className="w-1.5 h-1.5 rounded-full bg-success animate-pulse shrink-0"
+                                          aria-hidden="true"
+                                        />
+                                      )}
+                                      {formatDurationHM(getTaskDisplaySeconds(task))}
+                                    </span>
+                                  </div>
+
+                                  <div className="flex items-center gap-1.5 shrink-0">
                                     {safeUrl && (
                                       <a
                                         href={safeUrl}
@@ -1291,10 +1694,10 @@ export default function TasksDraftsPage() {
                                         disabled={isBusy}
                                         onClick={() => handleTaskStatusChange(task, 'Done')}
                                         title="Mark Done & log to Daily Logs"
-                                        className="inline-flex items-center gap-0.5 px-2 py-1 rounded bg-primary hover:bg-primary-hover text-on-primary text-[11px] font-semibold disabled:opacity-50 cursor-pointer"
+                                        aria-label="Mark Done"
+                                        className="w-6 h-6 rounded-full flex items-center justify-center shrink-0 bg-success text-white hover:opacity-90 disabled:opacity-50 cursor-pointer transition-opacity"
                                       >
-                                        <Check className="w-3 h-3" />
-                                        Done
+                                        <Check className="w-3.5 h-3.5" aria-hidden="true" />
                                       </button>
                                     )}
                                   </div>
@@ -1333,6 +1736,9 @@ export default function TasksDraftsPage() {
                         <th className="py-3 px-4 text-[11px] font-semibold uppercase tracking-wider text-on-surface whitespace-nowrap">
                           Status
                         </th>
+                        <th className="py-3 px-4 text-[11px] font-semibold uppercase tracking-wider text-on-surface whitespace-nowrap">
+                          Time Tracked
+                        </th>
                         <th className="py-3 px-4 text-[11px] font-semibold uppercase tracking-wider text-on-surface text-right whitespace-nowrap">
                           Action
                         </th>
@@ -1341,6 +1747,7 @@ export default function TasksDraftsPage() {
                     <tbody className="divide-y divide-outline bg-surface-container">
                       {paginatedListTasks.map((task) => {
                         const isBusy = busyTaskId === task.id;
+                        const isRunning = activeTimer?.task_id === task.id;
                         const isLogged = Boolean(task.logged_to_daily_log_date);
                         const projName = task.project_id ? projectMap.get(task.project_id) : '';
                         const safeUrl = sanitizeExternalUrl(task.source_url);
@@ -1348,7 +1755,12 @@ export default function TasksDraftsPage() {
                           PRIORITY_BADGE_STYLES[task.priority] || PRIORITY_BADGE_STYLES.Medium;
 
                         return (
-                          <tr key={task.id} className="hover:bg-surface transition-colors">
+                          <tr
+                            key={task.id}
+                            className={`transition-colors ${
+                              isRunning ? 'bg-primary-tint' : 'hover:bg-surface'
+                            }`}
+                          >
                             <td className="py-3 px-4 min-w-[260px]">
                               <div className="flex flex-wrap items-center gap-2">
                                 <button
@@ -1418,6 +1830,38 @@ export default function TasksDraftsPage() {
                                 options={TASK_COLUMN_OPTIONS}
                                 onChange={(val) => handleTaskStatusChange(task, val)}
                               />
+                            </td>
+
+                            <td className="py-3 px-4 whitespace-nowrap">
+                              <div className="inline-flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={timerBusy || isBusy}
+                                  onClick={() => handleToggleTimer(task)}
+                                  title={isRunning ? 'Stop timer' : 'Start timer'}
+                                  aria-label={isRunning ? 'Stop timer' : 'Start timer'}
+                                  className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 transition-colors cursor-pointer disabled:opacity-50 ${
+                                    isRunning
+                                      ? 'bg-error text-white hover:opacity-90'
+                                      : 'bg-surface-variant hover:bg-primary text-on-surface'
+                                  }`}
+                                >
+                                  {isRunning ? (
+                                    <Square className="w-3 h-3 fill-current" aria-hidden="true" />
+                                  ) : (
+                                    <Play className="w-3.5 h-3.5 fill-current ml-0.5" aria-hidden="true" />
+                                  )}
+                                </button>
+                                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-surface-container border border-outline font-mono text-xs font-medium tabular-nums text-on-surface">
+                                  {isRunning && (
+                                    <span
+                                      className="w-1.5 h-1.5 rounded-full bg-success animate-pulse shrink-0"
+                                      aria-hidden="true"
+                                    />
+                                  )}
+                                  {formatDurationHM(getTaskDisplaySeconds(task))}
+                                </span>
+                              </div>
                             </td>
 
                             <td className="py-3 px-4 whitespace-nowrap text-right">
@@ -1719,6 +2163,10 @@ export default function TasksDraftsPage() {
                           <span className="px-2 py-0.5 rounded bg-surface-variant text-on-surface-variant font-mono text-[11px] font-medium">
                             {projName}
                           </span>
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-surface border border-outline font-mono text-[11px] font-medium tabular-nums text-on-surface">
+                            <Clock className="w-3 h-3 text-muted" aria-hidden="true" />
+                            {formatDurationHM(task.total_time_seconds || 0)}
+                          </span>
                           <span className="text-xs text-muted tabular-nums">
                             {completedTime ? `Completed at ${completedTime} · ` : ''}
                             {task.source_space_name
@@ -1910,7 +2358,7 @@ export default function TasksDraftsPage() {
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-xl bg-surface-container border border-outline rounded-2xl shadow-2xl max-h-[90vh] flex flex-col overflow-hidden"
+            className="w-full max-w-2xl bg-surface-container border border-outline rounded-2xl shadow-2xl max-h-[90vh] flex flex-col overflow-hidden"
           >
             <div className="flex items-start justify-between gap-3 px-6 py-4 border-b border-outline bg-surface-container-low">
               <div className="flex flex-col gap-1 min-w-0">
@@ -2018,7 +2466,7 @@ export default function TasksDraftsPage() {
               <label className="flex flex-col gap-1">
                 <span className="text-xs font-semibold text-on-surface">Notes</span>
                 <textarea
-                  rows={4}
+                  rows={3}
                   disabled={savingDetail}
                   value={detailForm.notes}
                   onChange={(e) =>
@@ -2028,6 +2476,188 @@ export default function TasksDraftsPage() {
                   className="px-3 py-2 rounded-lg border border-outline-strong bg-surface text-sm text-on-surface whitespace-pre-wrap focus:border-primary-hover focus:outline-none"
                 />
               </label>
+
+              {/* Time Tracking Section */}
+              <div className="rounded-xl border border-outline bg-surface p-4 flex flex-col gap-3">
+                {/* Summary Strip */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-outline">
+                  <div className="flex items-center gap-2.5">
+                    <span
+                      className="w-8 h-8 rounded-lg bg-surface-container border border-outline flex items-center justify-center text-on-surface shrink-0"
+                      aria-hidden="true"
+                    >
+                      <Clock className="w-4 h-4" />
+                    </span>
+                    <div>
+                      <p className="text-[11px] font-semibold uppercase tracking-wider text-muted">
+                        Total Time Tracked
+                      </p>
+                      <p className="font-mono text-base font-bold text-on-surface tabular-nums inline-flex items-center gap-1.5">
+                        {activeTimer?.task_id === detailTask.id && (
+                          <span
+                            className="w-2 h-2 rounded-full bg-success animate-pulse shrink-0"
+                            aria-hidden="true"
+                          />
+                        )}
+                        {formatDurationHM(getTaskDisplaySeconds(detailTask))}
+                      </p>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={timerBusy}
+                    onClick={() => handleToggleTimer(detailTask)}
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold disabled:opacity-50 cursor-pointer transition-colors ${
+                      activeTimer?.task_id === detailTask.id
+                        ? 'bg-error text-white hover:opacity-90'
+                        : 'bg-primary hover:bg-primary-hover text-on-primary'
+                    }`}
+                  >
+                    {activeTimer?.task_id === detailTask.id ? (
+                      <>
+                        <Square className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                        <span>Stop Timer</span>
+                      </>
+                    ) : (
+                      <>
+                        <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                        <span>Start Timer</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                {/* Manual Time Entry */}
+                <div className="flex flex-wrap items-end gap-2">
+                  <label className="w-20 flex flex-col gap-1">
+                    <span className="text-[11px] font-semibold text-on-surface-variant">Hours</span>
+                    <input
+                      type="number"
+                      min="0"
+                      max="24"
+                      disabled={savingManualTime}
+                      value={manualHours}
+                      onChange={(e) => setManualHours(e.target.value)}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-surface-container text-on-surface border border-outline-strong focus:border-primary-hover focus:outline-none font-mono text-xs tabular-nums"
+                    />
+                  </label>
+                  <label className="w-20 flex flex-col gap-1">
+                    <span className="text-[11px] font-semibold text-on-surface-variant">
+                      Minutes
+                    </span>
+                    <input
+                      type="number"
+                      min="0"
+                      max="59"
+                      disabled={savingManualTime}
+                      value={manualMinutes}
+                      onChange={(e) => setManualMinutes(e.target.value)}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-surface-container text-on-surface border border-outline-strong focus:border-primary-hover focus:outline-none font-mono text-xs tabular-nums"
+                    />
+                  </label>
+                  <label className="flex-1 min-w-[150px] flex flex-col gap-1">
+                    <span className="text-[11px] font-semibold text-on-surface-variant">
+                      Note (optional)
+                    </span>
+                    <input
+                      type="text"
+                      disabled={savingManualTime}
+                      value={manualNote}
+                      onChange={(e) => setManualNote(e.target.value)}
+                      placeholder="e.g. Verified staging build"
+                      className="w-full px-3 py-1.5 rounded-lg bg-surface-container text-on-surface border border-outline-strong focus:border-primary-hover focus:outline-none text-xs"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    disabled={savingManualTime}
+                    onClick={handleAddManualTime}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-surface-container border border-outline-strong hover:bg-surface-variant text-on-surface text-xs font-semibold shrink-0 disabled:opacity-50 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{savingManualTime ? 'Adding…' : 'Add Time'}</span>
+                  </button>
+                </div>
+
+                {timeEntryError && (
+                  <p className="text-xs text-error bg-error-tint border border-error/20 rounded-lg px-3 py-1.5">
+                    {timeEntryError}
+                  </p>
+                )}
+
+                {/* Session History */}
+                <div>
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-muted mb-1.5">
+                    Session History
+                  </p>
+                  <div className="divide-y divide-outline border border-outline rounded-lg bg-surface-container max-h-36 overflow-y-auto">
+                    {detailTimeLoading ? (
+                      <p className="px-3 py-2.5 text-xs text-muted">Loading time entries…</p>
+                    ) : detailTimeLogs.length === 0 ? (
+                      <p className="px-3 py-2.5 text-xs text-muted">
+                        No time entries logged yet.
+                      </p>
+                    ) : (
+                      detailTimeLogs.map((entry) => {
+                        const isEntryRunning = entry.ended_at === null;
+                        return (
+                          <div
+                            key={entry.id}
+                            className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0 ${
+                                  entry.entry_type === 'timer'
+                                    ? 'bg-primary-tint text-on-surface border border-primary/40'
+                                    : 'bg-surface-variant text-on-surface-variant'
+                                }`}
+                              >
+                                {entry.entry_type === 'timer' ? 'Timer' : 'Manual'}
+                              </span>
+                              <span className="text-muted shrink-0 tabular-nums">
+                                {formatSessionTimestamp(entry.started_at || entry.created_at)}
+                              </span>
+                              {entry.note && (
+                                <span className="text-on-surface truncate" title={entry.note}>
+                                  {entry.note}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              {isEntryRunning ? (
+                                <span className="inline-flex items-center gap-1 font-mono text-xs font-semibold text-success tabular-nums">
+                                  <span
+                                    className="w-1.5 h-1.5 rounded-full bg-success animate-pulse"
+                                    aria-hidden="true"
+                                  />
+                                  {formatClockHMS(activeElapsedSeconds)}
+                                </span>
+                              ) : (
+                                <span className="font-mono text-xs font-medium text-on-surface tabular-nums">
+                                  {formatDurationHM(entry.duration_seconds)}
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                disabled={deletingTimeLogId === entry.id}
+                                onClick={() => handleDeleteTimeLog(entry)}
+                                title="Remove time entry"
+                                aria-label="Remove time entry"
+                                className="p-1 rounded text-on-surface-variant hover:text-error hover:bg-error-tint disabled:opacity-50 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              </div>
 
               <div className="rounded-xl bg-surface border border-outline px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
                 <div className="flex flex-wrap items-center gap-2 min-w-0">
