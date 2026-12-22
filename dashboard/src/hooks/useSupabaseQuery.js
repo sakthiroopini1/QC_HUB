@@ -152,15 +152,28 @@ export function useDedupedQuery(cacheKey, fetcher, deps = [], enabled = true) {
   useEffect(() => {
     mountedRef.current = true;
     const cleanupPromise = run(false);
+
+    // Automatically refresh project lists across pages when an admin adds or edits a project
+    const isProjectsQuery = typeof cacheKey === 'string' && cacheKey.includes('projects');
+    const handleProjectsUpdated = () => {
+      if (mountedRef.current) run(true);
+    };
+    if (isProjectsQuery) {
+      window.addEventListener('qc-hub:projects-updated', handleProjectsUpdated);
+    }
+
     return () => {
       mountedRef.current = false;
+      if (isProjectsQuery) {
+        window.removeEventListener('qc-hub:projects-updated', handleProjectsUpdated);
+      }
       if (cleanupPromise && typeof cleanupPromise.then === 'function') {
         cleanupPromise.then((abort) => {
           if (typeof abort === 'function') abort();
         });
       }
     };
-  }, [run]);
+  }, [run, cacheKey]);
 
   return { data, setData, loading, error, refetch: () => run(true) };
 }

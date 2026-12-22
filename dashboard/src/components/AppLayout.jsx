@@ -6,6 +6,7 @@ import {
   CheckSquare,
   ClipboardCheck,
   Bug,
+  FolderKanban,
   KeyRound,
   LogOut,
   Menu,
@@ -14,13 +15,16 @@ import {
 import { useAuth } from '../contexts/AuthContext';
 import { supabase } from '../lib/supabase';
 import ChangePasswordModal from './ChangePasswordModal';
+import ManageProjectsModal from './ManageProjectsModal';
 
 export default function AppLayout() {
   const { profile, role, signOut } = useAuth();
   const [pwOpen, setPwOpen] = useState(false);
+  const [projectsOpen, setProjectsOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [pendingDraftsCount, setPendingDraftsCount] = useState(0);
 
+  const isAdmin = role === 'admin';
   const isDeveloper = role === 'developer';
   const canManageTasks = role === 'admin' || role === 'qc_engineer';
 
@@ -136,6 +140,19 @@ export default function AppLayout() {
         </div>
 
         <div className="flex flex-col gap-1 pl-1">
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => {
+                setMobileNavOpen(false);
+                setProjectsOpen(true);
+              }}
+              className="flex items-center gap-2.5 py-1.5 text-xs font-medium text-on-surface-variant hover:text-on-surface cursor-pointer text-left"
+            >
+              <FolderKanban className="w-4 h-4" />
+              <span>Manage Projects</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setPwOpen(true)}
@@ -198,6 +215,9 @@ export default function AppLayout() {
       </div>
 
       <ChangePasswordModal open={pwOpen} onClose={() => setPwOpen(false)} />
+      {isAdmin && (
+        <ManageProjectsModal open={projectsOpen} onClose={() => setProjectsOpen(false)} />
+      )}
     </div>
   );
 }
