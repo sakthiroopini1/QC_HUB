@@ -407,10 +407,11 @@ CREATE TABLE IF NOT EXISTS public.qc_task_time_logs (
   owner_user_id uuid NOT NULL REFERENCES public.user_profiles(id) ON DELETE CASCADE,
   started_at timestamptz NOT NULL DEFAULT now(),
   ended_at timestamptz,
-  duration_seconds integer NOT NULL DEFAULT 0 CHECK (duration_seconds >= 0),
+  duration_seconds integer NOT NULL DEFAULT 0 CHECK (duration_seconds >= 0 AND duration_seconds <= 86400),
   entry_type text NOT NULL DEFAULT 'timer' CHECK (entry_type IN ('timer', 'manual')),
-  note text NOT NULL DEFAULT '',
-  created_at timestamptz NOT NULL DEFAULT now()
+  note text NOT NULL DEFAULT '' CHECK (char_length(note) <= 500),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT qc_task_time_logs_time_range_check CHECK (ended_at IS NULL OR ended_at >= started_at)
 );
 
 DO $$
@@ -516,9 +517,12 @@ CREATE INDEX IF NOT EXISTS idx_qc_tasks_project
 CREATE INDEX IF NOT EXISTS idx_qc_task_time_logs_task_created
   ON public.qc_task_time_logs (task_id, created_at DESC);
 
-CREATE INDEX IF NOT EXISTS idx_qc_task_time_logs_owner_active
+CREATE UNIQUE INDEX IF NOT EXISTS uq_qc_task_time_logs_owner_active_timer
   ON public.qc_task_time_logs (owner_user_id)
   WHERE ended_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_qc_task_time_logs_owner_started
+  ON public.qc_task_time_logs (owner_user_id, started_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_chat_sync_state_owner
   ON public.chat_sync_state (owner_user_id, last_synced_at DESC);
@@ -790,19 +794,90 @@ CREATE TRIGGER trg_daily_work_logs_updated_at
   BEFORE UPDATE ON public.daily_work_logs
   FOR EACH ROW EXECUTE FUNCTION internal.set_updated_at();
 
+CREATE OR REPLACE FUNCTION internal.recalculate_task_total_time(p_task_id uuid)
+RETURNS integer
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, internal
+AS $$
+DECLARE
+  v_total integer := 0;
+BEGIN
+  IF p_task_id IS NULL THEN
+    RETURN 0;
+  END IF;
+
+  SELECT COALESCE(SUM(l.duration_seconds), 0)::integer
+  INTO v_total
+  FROM public.qc_task_time_logs l
+  WHERE l.task_id = p_task_id
+    AND l.ended_at IS NOT NULL;
+
+  UPDATE public.qc_tasks
+  SET total_time_seconds = v_total
+  WHERE id = p_task_id;
+
+  RETURN v_total;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION internal.qc_task_time_logs_before_write()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, internal
+AS $$
+BEGIN
+  NEW.note := COALESCE(NEW.note, '');
+  IF NEW.ended_at IS NULL THEN
+    NEW.duration_seconds := 0;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION internal.qc_task_time_logs_after_change()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, internal
+AS $$
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    PERFORM internal.recalculate_task_total_time(OLD.task_id);
+    RETURN OLD;
+  END IF;
+
+  IF TG_OP = 'UPDATE' AND OLD.task_id IS DISTINCT FROM NEW.task_id THEN
+    PERFORM internal.recalculate_task_total_time(OLD.task_id);
+  END IF;
+
+  PERFORM internal.recalculate_task_total_time(NEW.task_id);
+  RETURN NEW;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION internal.qc_tasks_lifecycle_trigger()
 RETURNS trigger
 LANGUAGE plpgsql
-SET search_path = ''
+SET search_path = public, internal
 AS $$
 BEGIN
   NEW.updated_at := now();
 
   IF TG_OP = 'INSERT' THEN
+    NEW.total_time_seconds := 0;
     IF NEW.status = 'Done' AND NEW.completed_at IS NULL THEN
       NEW.completed_at := now();
     END IF;
   ELSIF TG_OP = 'UPDATE' THEN
+    -- Never trust a client-supplied total_time_seconds; always derive from time logs
+    SELECT COALESCE(SUM(l.duration_seconds), 0)::integer
+    INTO NEW.total_time_seconds
+    FROM public.qc_task_time_logs l
+    WHERE l.task_id = NEW.id
+      AND l.ended_at IS NOT NULL;
+
     IF NEW.status = 'Done' AND OLD.status IS DISTINCT FROM 'Done' THEN
       NEW.completed_at := COALESCE(NEW.completed_at, now());
     ELSIF NEW.status <> 'Done' AND OLD.status = 'Done' THEN
@@ -822,6 +897,9 @@ BEGIN
 END;
 $$;
 
+REVOKE ALL ON FUNCTION internal.recalculate_task_total_time(uuid) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION internal.recalculate_task_total_time(uuid) TO authenticated;
+
 DROP TRIGGER IF EXISTS trg_task_drafts_updated_at ON public.task_drafts;
 CREATE TRIGGER trg_task_drafts_updated_at
   BEFORE UPDATE ON public.task_drafts
@@ -831,6 +909,16 @@ DROP TRIGGER IF EXISTS trg_qc_tasks_lifecycle ON public.qc_tasks;
 CREATE TRIGGER trg_qc_tasks_lifecycle
   BEFORE INSERT OR UPDATE ON public.qc_tasks
   FOR EACH ROW EXECUTE FUNCTION internal.qc_tasks_lifecycle_trigger();
+
+DROP TRIGGER IF EXISTS trg_qc_task_time_logs_before_write ON public.qc_task_time_logs;
+CREATE TRIGGER trg_qc_task_time_logs_before_write
+  BEFORE INSERT OR UPDATE ON public.qc_task_time_logs
+  FOR EACH ROW EXECUTE FUNCTION internal.qc_task_time_logs_before_write();
+
+DROP TRIGGER IF EXISTS trg_qc_task_time_logs_after_change ON public.qc_task_time_logs;
+CREATE TRIGGER trg_qc_task_time_logs_after_change
+  AFTER INSERT OR UPDATE OR DELETE ON public.qc_task_time_logs
+  FOR EACH ROW EXECUTE FUNCTION internal.qc_task_time_logs_after_change();
 
 DROP TRIGGER IF EXISTS trg_chat_sync_state_updated_at ON public.chat_sync_state;
 CREATE TRIGGER trg_chat_sync_state_updated_at
@@ -1499,8 +1587,17 @@ DROP POLICY IF EXISTS "qc_task_time_logs_owner_insert" ON public.qc_task_time_lo
 CREATE POLICY "qc_task_time_logs_owner_insert" ON public.qc_task_time_logs
   FOR INSERT TO authenticated
   WITH CHECK (
-    internal.is_admin()
-    OR (internal.current_user_role() = 'qc_engineer' AND owner_user_id = (SELECT auth.uid()))
+    (
+      internal.is_admin()
+      OR (internal.current_user_role() = 'qc_engineer' AND owner_user_id = (SELECT auth.uid()))
+    )
+    AND EXISTS (
+      SELECT 1
+      FROM public.qc_tasks t
+      WHERE t.id = task_id
+        AND (t.owner_user_id = (SELECT auth.uid()) OR internal.is_admin())
+        AND t.owner_user_id = owner_user_id
+    )
   );
 
 DROP POLICY IF EXISTS "qc_task_time_logs_owner_update" ON public.qc_task_time_logs;
@@ -1511,8 +1608,17 @@ CREATE POLICY "qc_task_time_logs_owner_update" ON public.qc_task_time_logs
     OR (internal.current_user_role() = 'qc_engineer' AND owner_user_id = (SELECT auth.uid()))
   )
   WITH CHECK (
-    internal.is_admin()
-    OR (internal.current_user_role() = 'qc_engineer' AND owner_user_id = (SELECT auth.uid()))
+    (
+      internal.is_admin()
+      OR (internal.current_user_role() = 'qc_engineer' AND owner_user_id = (SELECT auth.uid()))
+    )
+    AND EXISTS (
+      SELECT 1
+      FROM public.qc_tasks t
+      WHERE t.id = task_id
+        AND (t.owner_user_id = (SELECT auth.uid()) OR internal.is_admin())
+        AND t.owner_user_id = owner_user_id
+    )
   );
 
 DROP POLICY IF EXISTS "qc_task_time_logs_owner_delete" ON public.qc_task_time_logs;

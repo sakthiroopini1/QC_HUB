@@ -1,25 +1,28 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Link } from 'react-router-dom';
 import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronUp,
   Clock,
+  Copy,
   ExternalLink,
+  FileText,
   GripVertical,
   History,
   Kanban,
   LayoutList,
   Lock,
   MessageSquare,
+  Pause,
   Pencil,
   Play,
   Plus,
   RefreshCw,
   Save,
   Search,
-  Sparkles,
   Square,
   Trash2,
   Undo2,
@@ -33,6 +36,20 @@ import {
   sanitizeExternalUrl,
   useDebounce,
 } from '../lib/security';
+import {
+  buildTimeReportSummaryText,
+  copyTextToClipboard,
+  formatClockHMS,
+  formatDurationHM,
+  formatSessionTimestamp,
+  getLocalDateKey,
+  getLocalDayBoundsIso,
+  getReportDateRange,
+  groupTimeLogsForReport,
+  MAX_DURATION_SECONDS,
+  MAX_NOTE_LENGTH,
+  validateManualTimeEntry,
+} from '../utils/timeTracking';
 import { getFriendlyErrorMessage, useDedupedQuery } from '../hooks/useSupabaseQuery';
 import { useDelayedLoading } from '../hooks/useDelayedLoading';
 import CustomSelect from '../components/CustomSelect';
@@ -135,13 +152,53 @@ const PRIORITY_BADGE_STYLES = {
 };
 
 const VIEW_MODE_STORAGE_KEY = 'qc-hub:tasks-view-mode';
+const PAUSED_TIMER_STORAGE_PREFIX = 'qc-hub:paused-timer';
 
 function readInitialViewMode() {
   try {
     const saved = window.localStorage.getItem(VIEW_MODE_STORAGE_KEY);
-    return saved === 'list' || saved === 'kanban' ? saved : 'kanban';
+    return saved === 'list' || saved === 'kanban' ? saved : 'list';
   } catch {
-    return 'kanban';
+    return 'list';
+  }
+}
+
+function getPausedTimerStorageKey(userId) {
+  return `${PAUSED_TIMER_STORAGE_PREFIX}:${userId || 'anon'}`;
+}
+
+function readPausedTimer(userId) {
+  if (!userId) return null;
+  try {
+    const raw = window.localStorage.getItem(getPausedTimerStorageKey(userId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed.taskId !== 'string' || !parsed.taskId) return null;
+    const accumulatedSeconds = Math.max(
+      0,
+      Math.min(MAX_DURATION_SECONDS, Math.floor(Number(parsed.accumulatedSeconds) || 0))
+    );
+    return {
+      taskId: parsed.taskId,
+      accumulatedSeconds,
+      pausedAt: typeof parsed.pausedAt === 'string' ? parsed.pausedAt : new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writePausedTimer(userId, value) {
+  if (!userId) return;
+  try {
+    const key = getPausedTimerStorageKey(userId);
+    if (!value) {
+      window.localStorage.removeItem(key);
+    } else {
+      window.localStorage.setItem(key, JSON.stringify(value));
+    }
+  } catch {
+    // Ignore storage errors (private browsing / quota)
   }
 }
 
@@ -162,36 +219,7 @@ function formatTimePill(isoOrDate) {
 }
 
 function getTodayIstDateString() {
-  return new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
-}
-
-function formatDurationHM(totalSeconds) {
-  const safe = Math.max(0, Math.floor(Number(totalSeconds) || 0));
-  const h = Math.floor(safe / 3600);
-  const m = Math.floor((safe % 3600) / 60);
-  return `${h}h ${String(m).padStart(2, '0')}m`;
-}
-
-function formatClockHMS(totalSeconds) {
-  const safe = Math.max(0, Math.floor(Number(totalSeconds) || 0));
-  const h = Math.floor(safe / 3600);
-  const m = Math.floor((safe % 3600) / 60);
-  const s = safe % 60;
-  return [h, m, s].map((v) => String(v).padStart(2, '0')).join(':');
-}
-
-function formatSessionTimestamp(iso) {
-  if (!iso) return '';
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return '';
-  return date.toLocaleString('en-IN', {
-    day: '2-digit',
-    month: 'short',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: true,
-    timeZone: 'Asia/Kolkata',
-  });
+  return getLocalDateKey();
 }
 
 function cleanNoteSnippet(text) {
@@ -342,10 +370,16 @@ export default function TasksDraftsPage() {
   const { profile, role } = useAuth();
   const canManage = role === 'admin' || role === 'qc_engineer';
 
-  // Active workspace tab: 'active' | 'drafts' | 'done'
+  // Active workspace tab: 'active' | 'drafts' | 'done' | 'report'
   const [activeTab, setActiveTab] = useState('active');
   const [lastReviewedAt, setLastReviewedAt] = useState(() => new Date());
   const [refreshing, setRefreshing] = useState(false);
+
+  // Time Report state
+  const [reportRangeType, setReportRangeType] = useState('today'); // 'today' | 'yesterday' | 'week' | 'custom'
+  const [reportCustomDate, setReportCustomDate] = useState(() => getLocalDateKey());
+  const [expandedReportKeys, setExpandedReportKeys] = useState(() => ({}));
+  const [reportCopied, setReportCopied] = useState(false);
 
   // Draft triage state
   const [busyDraftId, setBusyDraftId] = useState(null);
@@ -379,16 +413,30 @@ export default function TasksDraftsPage() {
 
   // Time Tracking state
   const [activeTimer, setActiveTimer] = useState(null);
+  const [pausedTimer, setPausedTimer] = useState(null); // { taskId, accumulatedSeconds, pausedAt }
+  const [timerAccumulatedSeconds, setTimerAccumulatedSeconds] = useState(0);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [timerBusy, setTimerBusy] = useState(false);
+  const timerActionLockRef = useRef(false);
   const [detailTimeLogs, setDetailTimeLogs] = useState([]);
   const [detailTimeLoading, setDetailTimeLoading] = useState(false);
   const [manualHours, setManualHours] = useState('0');
   const [manualMinutes, setManualMinutes] = useState('30');
   const [manualNote, setManualNote] = useState('');
-  const [savingManualTime, setSavingManualTime] = useState(false);
+  const [isSubmittingTime, setIsSubmittingTime] = useState(false);
+  const manualSubmitLockRef = useRef(false);
   const [deletingTimeLogId, setDeletingTimeLogId] = useState(null);
   const [timeEntryError, setTimeEntryError] = useState('');
+
+  // Inline Edit Logged Time Entry state (shared by Session History & Time Report Details)
+  const [editingSessionId, setEditingSessionId] = useState(null);
+  const [editingSessionSource, setEditingSessionSource] = useState(null); // 'modal' | 'report'
+  const [editSessionHours, setEditSessionHours] = useState('0');
+  const [editSessionMinutes, setEditSessionMinutes] = useState('0');
+  const [editSessionNote, setEditSessionNote] = useState('');
+  const [editSessionError, setEditSessionError] = useState('');
+  const [savingSessionEdit, setSavingSessionEdit] = useState(false);
+  const sessionEditLockRef = useRef(false);
 
   // Busy / delete confirmation state
   const [busyTaskId, setBusyTaskId] = useState(null);
@@ -417,6 +465,15 @@ export default function TasksDraftsPage() {
     return () => window.clearTimeout(timerId);
   }, [actionNotice]);
 
+  // Hydrate any locally saved paused timer session on mount / user switch
+  useEffect(() => {
+    if (!profile?.id) {
+      setPausedTimer(null);
+      return;
+    }
+    setPausedTimer(readPausedTimer(profile.id));
+  }, [profile?.id]);
+
   // Live 1-second tick only while a timer is actively running
   useEffect(() => {
     if (!activeTimer) return undefined;
@@ -426,6 +483,19 @@ export default function TasksDraftsPage() {
     }, 1000);
     return () => window.clearInterval(intervalId);
   }, [activeTimer]);
+
+  // Reset copy button label on unmount
+  useEffect(() => {
+    if (!reportCopied) return undefined;
+    const tId = window.setTimeout(() => setReportCopied(false), 1500);
+    return () => window.clearTimeout(tId);
+  }, [reportCopied]);
+
+  const todayKey = getLocalDateKey();
+  const reportRange = useMemo(
+    () => getReportDateRange(reportRangeType, reportCustomDate),
+    [reportRangeType, reportCustomDate]
+  );
 
   function handleSetViewMode(nextMode) {
     setViewMode(nextMode);
@@ -509,9 +579,72 @@ export default function TasksDraftsPage() {
       if (error) throw error;
       const running = Array.isArray(data) && data.length > 0 ? data[0] : null;
       setActiveTimer(running);
+      if (running) {
+        // A running timer in Supabase takes precedence over any stale paused state
+        setPausedTimer((prev) => {
+          if (prev && prev.taskId !== running.task_id) {
+            writePausedTimer(profile.id, null);
+            return null;
+          }
+          return prev;
+        });
+      }
       return running;
     },
     [profile?.id],
+    Boolean(canManage && profile?.id)
+  );
+
+  // Today's saved time logs (Asia/Kolkata day boundaries) for header pill & List View "today" readouts
+  const {
+    data: todayTimeLogs,
+    refetch: refetchTodayLogs,
+  } = useDedupedQuery(
+    profile?.id ? `tasks:today_time_logs:${profile.id}:${todayKey}` : 'tasks:today_time_logs:none',
+    async () => {
+      if (!profile?.id) return [];
+      const { startIso, endIso } = getLocalDayBoundsIso(todayKey, todayKey);
+      const { data, error } = await supabase
+        .from('qc_task_time_logs')
+        .select('id, task_id, started_at, ended_at, duration_seconds, entry_type')
+        .eq('owner_user_id', profile.id)
+        .gte('started_at', startIso)
+        .lte('started_at', endIso)
+        .order('started_at', { ascending: false })
+        .limit(500);
+      if (error) throw error;
+      return data || [];
+    },
+    [profile?.id, todayKey],
+    Boolean(canManage && profile?.id)
+  );
+
+  // Time Report query joined with qc_tasks for the selected local-timezone range
+  const {
+    data: reportTimeLogs,
+    loading: reportLoading,
+    error: reportError,
+    refetch: refetchReportLogs,
+  } = useDedupedQuery(
+    profile?.id
+      ? `tasks:report_time_logs:${profile.id}:${reportRange.startDateKey}:${reportRange.endDateKey}`
+      : 'tasks:report_time_logs:none',
+    async () => {
+      if (!profile?.id) return [];
+      const { data, error } = await supabase
+        .from('qc_task_time_logs')
+        .select(
+          'id, task_id, owner_user_id, started_at, ended_at, duration_seconds, entry_type, note, created_at, qc_tasks ( id, title, project_id )'
+        )
+        .eq('owner_user_id', profile.id)
+        .gte('started_at', reportRange.startIso)
+        .lte('started_at', reportRange.endIso)
+        .order('started_at', { ascending: false })
+        .limit(1000);
+      if (error) throw error;
+      return data || [];
+    },
+    [profile?.id, reportRange.startDateKey, reportRange.endDateKey],
     Boolean(canManage && profile?.id)
   );
 
@@ -522,10 +655,50 @@ export default function TasksDraftsPage() {
     return Math.max(0, Math.floor((nowTick - startedMs) / 1000));
   }, [activeTimer, nowTick]);
 
-  const activeTimerTask = useMemo(
-    () => (activeTimer ? (tasks || []).find((t) => t.id === activeTimer.task_id) || null : null),
-    [activeTimer, tasks]
+  const tasksById = useMemo(() => {
+    const map = new Map();
+    for (const t of tasks || []) map.set(t.id, t);
+    return map;
+  }, [tasks]);
+
+  const pillTaskId = activeTimer?.task_id || pausedTimer?.taskId || null;
+  const isTimerPaused = !activeTimer && Boolean(pausedTimer?.taskId);
+  const pillTask = useMemo(
+    () => (pillTaskId ? tasksById.get(pillTaskId) || null : null),
+    [pillTaskId, tasksById]
   );
+
+  const pillDisplaySeconds = useMemo(() => {
+    if (activeTimer) {
+      return timerAccumulatedSeconds + activeElapsedSeconds;
+    }
+    if (pausedTimer) {
+      return pausedTimer.accumulatedSeconds;
+    }
+    return 0;
+  }, [activeTimer, pausedTimer, timerAccumulatedSeconds, activeElapsedSeconds]);
+
+  const todaySecondsByTask = useMemo(() => {
+    const map = new Map();
+    for (const row of todayTimeLogs || []) {
+      if (row.ended_at === null) continue;
+      const secs = Math.max(0, Math.floor(Number(row.duration_seconds) || 0));
+      map.set(row.task_id, (map.get(row.task_id) || 0) + secs);
+    }
+    return map;
+  }, [todayTimeLogs]);
+
+  const allTodaySeconds = useMemo(() => {
+    let sum = 0;
+    for (const secs of todaySecondsByTask.values()) sum += secs;
+    if (activeTimer) {
+      const startedDay = getLocalDateKey(activeTimer.started_at);
+      if (startedDay === todayKey) {
+        sum += activeElapsedSeconds;
+      }
+    }
+    return sum;
+  }, [todaySecondsByTask, activeTimer, activeElapsedSeconds, todayKey]);
 
   function getTaskDisplaySeconds(task) {
     const base = Math.max(0, Number(task?.total_time_seconds) || 0);
@@ -533,6 +706,26 @@ export default function TasksDraftsPage() {
       return base + activeElapsedSeconds;
     }
     return base;
+  }
+
+  function getTaskTodaySeconds(task) {
+    if (!task?.id) return 0;
+    const saved = todaySecondsByTask.get(task.id) || 0;
+    if (activeTimer && activeTimer.task_id === task.id) {
+      const startedDay = getLocalDateKey(activeTimer.started_at);
+      if (startedDay === todayKey) {
+        return saved + activeElapsedSeconds;
+      }
+    }
+    return saved;
+  }
+
+  async function refreshTimeState(taskIdForModal = null) {
+    const jobs = [refetchTasks(), refetchTodayLogs(), refetchReportLogs()];
+    if (taskIdForModal) {
+      jobs.push(loadTaskTimeLogs(taskIdForModal));
+    }
+    await Promise.all(jobs);
   }
 
   async function loadTaskTimeLogs(taskId) {
@@ -562,126 +755,206 @@ export default function TasksDraftsPage() {
     }
   }
 
-  async function recalculateTaskTotalSeconds(taskId) {
-    const { data, error } = await supabase
-      .from('qc_task_time_logs')
-      .select('duration_seconds')
-      .eq('task_id', taskId)
-      .not('ended_at', 'is', null);
-    if (error) throw error;
-
-    const totalSeconds = (data || []).reduce(
-      (sum, row) => sum + Math.max(0, Number(row.duration_seconds) || 0),
-      0
-    );
-
-    const { error: updErr } = await supabase
-      .from('qc_tasks')
-      .update({ total_time_seconds: totalSeconds })
-      .eq('id', taskId);
-    if (updErr) throw updErr;
-
-    setTasks((current) =>
-      Array.isArray(current)
-        ? current.map((item) =>
-            item.id === taskId ? { ...item, total_time_seconds: totalSeconds } : item
-          )
-        : current
-    );
-
-    return totalSeconds;
-  }
-
-  async function stopRunningTimer(timerToStop, { silent = false } = {}) {
-    if (!timerToStop?.id) return 0;
-    const endedAtIso = new Date().toISOString();
+  async function closeRunningTimerRow(timerToStop) {
+    if (!timerToStop?.id) return { elapsedSeconds: 0, wasCapped: false };
     const startedMs = Date.parse(timerToStop.started_at);
-    const elapsedSeconds = Number.isNaN(startedMs)
-      ? 0
-      : Math.max(1, Math.floor((Date.now() - startedMs) / 1000));
+    const nowMs = Date.now();
+    const safeEndMs = Number.isNaN(startedMs) ? nowMs : Math.max(startedMs, nowMs);
+    const rawElapsed = Number.isNaN(startedMs)
+      ? 1
+      : Math.max(1, Math.floor((safeEndMs - startedMs) / 1000));
+    const wasCapped = rawElapsed > MAX_DURATION_SECONDS;
+    const clampedSeconds = Math.min(MAX_DURATION_SECONDS, rawElapsed);
+    const endedAtIso = new Date(safeEndMs).toISOString();
 
     const { error: stopErr } = await supabase
       .from('qc_task_time_logs')
       .update({
         ended_at: endedAtIso,
-        duration_seconds: elapsedSeconds,
+        duration_seconds: clampedSeconds,
       })
       .eq('id', timerToStop.id);
     if (stopErr) throw stopErr;
 
     setActiveTimer((prev) => (prev?.id === timerToStop.id ? null : prev));
-    await recalculateTaskTotalSeconds(timerToStop.task_id);
-
-    if (detailTaskId === timerToStop.task_id) {
-      await loadTaskTimeLogs(timerToStop.task_id);
-    }
-
-    if (!silent) {
-      const targetTask = (tasks || []).find((t) => t.id === timerToStop.task_id);
-      const label = targetTask?.title ? `"${targetTask.title}"` : 'task';
-      setActionNotice(`Stopped timer on ${label} (+${formatDurationHM(elapsedSeconds)}).`);
-    }
-
-    return elapsedSeconds;
+    return { elapsedSeconds: clampedSeconds, wasCapped };
   }
 
-  async function handleStopActiveTimer() {
-    if (!activeTimer || timerBusy) return;
+  function clearPausedTimerState() {
+    setPausedTimer(null);
+    setTimerAccumulatedSeconds(0);
+    if (profile?.id) writePausedTimer(profile.id, null);
+  }
+
+  async function startFreshTimerRow(task, baseAccumulatedSeconds = 0) {
+    const startedAtIso = new Date().toISOString();
+    const { data: createdLog, error: insErr } = await supabase
+      .from('qc_task_time_logs')
+      .insert({
+        task_id: task.id,
+        owner_user_id: profile.id,
+        started_at: startedAtIso,
+        ended_at: null,
+        duration_seconds: 0,
+        entry_type: 'timer',
+        note: '',
+      })
+      .select(
+        'id, task_id, owner_user_id, started_at, ended_at, duration_seconds, entry_type, note, created_at'
+      )
+      .single();
+
+    if (insErr) {
+      if (insErr.code === '23505') {
+        await refetchActiveTimer();
+        throw new Error('Another timer is already running in a different tab. Synced now.');
+      }
+      throw insErr;
+    }
+
+    setPausedTimer(null);
+    if (profile?.id) writePausedTimer(profile.id, null);
+    setTimerAccumulatedSeconds(baseAccumulatedSeconds);
+    setActiveTimer(createdLog);
+    setNowTick(Date.now());
+    return createdLog;
+  }
+
+  async function handlePauseActiveTimer() {
+    if (!canManage || !profile?.id || !activeTimer || timerActionLockRef.current) return;
+    timerActionLockRef.current = true;
     setTimerBusy(true);
     setActionError('');
     setTimeEntryError('');
+
     try {
-      await stopRunningTimer(activeTimer);
+      const taskId = activeTimer.task_id;
+      const { elapsedSeconds, wasCapped } = await closeRunningTimerRow(activeTimer);
+      const nextPaused = {
+        taskId,
+        accumulatedSeconds: Math.min(
+          MAX_DURATION_SECONDS,
+          timerAccumulatedSeconds + elapsedSeconds
+        ),
+        pausedAt: new Date().toISOString(),
+      };
+      setPausedTimer(nextPaused);
+      setTimerAccumulatedSeconds(nextPaused.accumulatedSeconds);
+      writePausedTimer(profile.id, nextPaused);
+
+      await refreshTimeState(detailTaskId === taskId ? taskId : null);
+
+      const targetTask = tasksById.get(taskId);
+      const label = targetTask?.title ? `"${targetTask.title}"` : 'task';
+      setActionNotice(
+        wasCapped
+          ? `Paused ${label} (session capped at 24h 00m).`
+          : `Paused timer on ${label} — saved +${formatDurationHM(elapsedSeconds)}.`
+      );
+    } catch (err) {
+      setActionError(
+        getFriendlyErrorMessage(err, "Couldn't pause the timer right now. Please try again.")
+      );
+    } finally {
+      setTimerBusy(false);
+      timerActionLockRef.current = false;
+    }
+  }
+
+  async function handleResumePausedTimer() {
+    if (!canManage || !profile?.id || !pausedTimer?.taskId || timerActionLockRef.current) return;
+    const targetTask = tasksById.get(pausedTimer.taskId);
+    if (!targetTask) {
+      clearPausedTimerState();
+      return;
+    }
+
+    timerActionLockRef.current = true;
+    setTimerBusy(true);
+    setActionError('');
+    setTimeEntryError('');
+
+    try {
+      await startFreshTimerRow(targetTask, pausedTimer.accumulatedSeconds);
+      await refreshTimeState(detailTaskId === targetTask.id ? targetTask.id : null);
+      setActionNotice(`Resumed timer for "${targetTask.title}".`);
+    } catch (err) {
+      setActionError(
+        getFriendlyErrorMessage(err, "Couldn't resume the timer right now. Please try again.")
+      );
+    } finally {
+      setTimerBusy(false);
+      timerActionLockRef.current = false;
+    }
+  }
+
+  async function handleStopActiveTimer() {
+    if ((!activeTimer && !pausedTimer) || timerActionLockRef.current) return;
+    timerActionLockRef.current = true;
+    setTimerBusy(true);
+    setActionError('');
+    setTimeEntryError('');
+
+    try {
+      if (activeTimer) {
+        const taskId = activeTimer.task_id;
+        const { elapsedSeconds, wasCapped } = await closeRunningTimerRow(activeTimer);
+        clearPausedTimerState();
+        await refreshTimeState(detailTaskId === taskId ? taskId : null);
+        const targetTask = tasksById.get(taskId);
+        const label = targetTask?.title ? `"${targetTask.title}"` : 'task';
+        setActionNotice(
+          wasCapped
+            ? `Stopped timer on ${label} (session capped at 24h 00m).`
+            : `Stopped timer on ${label} (+${formatDurationHM(elapsedSeconds)}).`
+        );
+      } else if (pausedTimer) {
+        const taskId = pausedTimer.taskId;
+        clearPausedTimerState();
+        await refreshTimeState(detailTaskId === taskId ? taskId : null);
+        const targetTask = tasksById.get(taskId);
+        const label = targetTask?.title ? `"${targetTask.title}"` : 'task';
+        setActionNotice(`Stopped and saved session for ${label}.`);
+      }
     } catch (err) {
       setActionError(
         getFriendlyErrorMessage(err, "Couldn't stop the timer right now. Please try again.")
       );
     } finally {
       setTimerBusy(false);
+      timerActionLockRef.current = false;
     }
   }
 
   async function handleToggleTimer(task) {
-    if (!canManage || !profile?.id || !task?.id || timerBusy) return;
+    if (!canManage || !profile?.id || !task?.id || timerActionLockRef.current) return;
+
+    // Clicking Pause on the actively running task
+    if (activeTimer && activeTimer.task_id === task.id) {
+      await handlePauseActiveTimer();
+      return;
+    }
+
+    // Clicking Play on the currently paused task resumes it seamlessly
+    if (!activeTimer && pausedTimer?.taskId === task.id) {
+      await handleResumePausedTimer();
+      return;
+    }
+
+    timerActionLockRef.current = true;
     setTimerBusy(true);
     setActionError('');
     setTimeEntryError('');
 
     try {
-      // Clicking Stop on the currently running task
-      if (activeTimer && activeTimer.task_id === task.id) {
-        await stopRunningTimer(activeTimer);
-        return;
-      }
-
-      // Single active timer rule: stop any previously running timer first
+      // Single active timer rule: cleanly close & save any previously running timer first
       if (activeTimer) {
-        await stopRunningTimer(activeTimer, { silent: true });
+        await closeRunningTimerRow(activeTimer);
       }
+      clearPausedTimerState();
 
-      const startedAtIso = new Date().toISOString();
-      const { data: createdLog, error: insErr } = await supabase
-        .from('qc_task_time_logs')
-        .insert({
-          task_id: task.id,
-          owner_user_id: profile.id,
-          started_at: startedAtIso,
-          ended_at: null,
-          duration_seconds: 0,
-          entry_type: 'timer',
-          note: '',
-        })
-        .select(
-          'id, task_id, owner_user_id, started_at, ended_at, duration_seconds, entry_type, note, created_at'
-        )
-        .single();
-      if (insErr) throw insErr;
-
-      setActiveTimer(createdLog);
-      setNowTick(Date.now());
-      if (detailTaskId === task.id) {
-        await loadTaskTimeLogs(task.id);
-      }
+      await startFreshTimerRow(task, 0);
+      await refreshTimeState(detailTaskId === task.id ? task.id : null);
       setActionNotice(`Started timer for "${task.title}".`);
     } catch (err) {
       setActionError(
@@ -689,20 +962,29 @@ export default function TasksDraftsPage() {
       );
     } finally {
       setTimerBusy(false);
+      timerActionLockRef.current = false;
     }
   }
 
   async function handleAddManualTime() {
-    if (!canManage || !profile?.id || !detailTask?.id || savingManualTime) return;
-    const h = Math.max(0, Number.parseInt(manualHours, 10) || 0);
-    const m = Math.max(0, Number.parseInt(manualMinutes, 10) || 0);
-    const durationSeconds = h * 3600 + m * 60;
-    if (durationSeconds <= 0) {
-      setTimeEntryError('Please enter at least 1 minute to log time.');
+    if (
+      !canManage ||
+      !profile?.id ||
+      !detailTask?.id ||
+      isSubmittingTime ||
+      manualSubmitLockRef.current
+    ) {
       return;
     }
 
-    setSavingManualTime(true);
+    const validation = validateManualTimeEntry(manualHours, manualMinutes, manualNote);
+    if (!validation.valid) {
+      setTimeEntryError(validation.error);
+      return;
+    }
+
+    manualSubmitLockRef.current = true;
+    setIsSubmittingTime(true);
     setTimeEntryError('');
     setActionError('');
 
@@ -713,50 +995,269 @@ export default function TasksDraftsPage() {
         owner_user_id: profile.id,
         started_at: nowIso,
         ended_at: nowIso,
-        duration_seconds: durationSeconds,
+        duration_seconds: validation.durationSeconds,
         entry_type: 'manual',
-        note: manualNote.trim(),
+        note: validation.note,
       });
       if (insErr) throw insErr;
 
-      await recalculateTaskTotalSeconds(detailTask.id);
-      await loadTaskTimeLogs(detailTask.id);
+      // Server-side trigger recalculates public.qc_tasks.total_time_seconds automatically
+      await refreshTimeState(detailTask.id);
       setManualHours('0');
       setManualMinutes('30');
       setManualNote('');
-      setActionNotice(`Added ${formatDurationHM(durationSeconds)} to "${detailTask.title}".`);
+      setActionNotice(
+        `Added ${formatDurationHM(validation.durationSeconds)} to "${detailTask.title}".`
+      );
     } catch (err) {
       setTimeEntryError(
         getFriendlyErrorMessage(err, "Couldn't add manual time right now. Please try again.")
       );
     } finally {
-      setSavingManualTime(false);
+      setIsSubmittingTime(false);
+      manualSubmitLockRef.current = false;
     }
   }
 
+  function openEditSession(session, source) {
+    if (!canManage || !session?.id) return;
+    const endedAt = session.ended_at !== undefined ? session.ended_at : session.endedAt;
+    if (session.isRunning || endedAt === null || endedAt === undefined) return;
+    const rawSecs =
+      session.duration_seconds !== undefined ? session.duration_seconds : session.durationSeconds;
+    const totalSecs = Math.max(0, Math.floor(Number(rawSecs) || 0));
+    const h = Math.floor(totalSecs / 3600);
+    const m = Math.floor((totalSecs % 3600) / 60);
+    setEditingSessionId(session.id);
+    setEditingSessionSource(source);
+    setEditSessionHours(String(h));
+    setEditSessionMinutes(String(m));
+    setEditSessionNote(session.note || '');
+    setEditSessionError('');
+  }
+
+  function cancelEditSession() {
+    if (savingSessionEdit) return;
+    setEditingSessionId(null);
+    setEditingSessionSource(null);
+    setEditSessionError('');
+  }
+
+  async function handleSaveEditSession(session) {
+    if (
+      !canManage ||
+      !profile?.id ||
+      !session?.id ||
+      savingSessionEdit ||
+      sessionEditLockRef.current
+    ) {
+      return;
+    }
+
+    const endedAt = session.ended_at !== undefined ? session.ended_at : session.endedAt;
+    if (session.isRunning || endedAt === null || endedAt === undefined) {
+      setEditSessionError('Stop the active timer first before editing this entry.');
+      return;
+    }
+
+    const validation = validateManualTimeEntry(
+      editSessionHours,
+      editSessionMinutes,
+      editSessionNote
+    );
+    if (!validation.valid) {
+      setEditSessionError(validation.error);
+      return;
+    }
+
+    const startedAt = session.started_at || session.startedAt || session.created_at;
+    const startedMs = Date.parse(startedAt);
+    if (Number.isNaN(startedMs)) {
+      setEditSessionError('Could not read the start time for this entry.');
+      return;
+    }
+
+    const recalculatedEndedAt = new Date(
+      startedMs + validation.durationSeconds * 1000
+    ).toISOString();
+    const targetTaskId = session.task_id || session.taskId || null;
+
+    sessionEditLockRef.current = true;
+    setSavingSessionEdit(true);
+    setEditSessionError('');
+    setTimeEntryError('');
+    setActionError('');
+
+    try {
+      const { error: updErr } = await supabase
+        .from('qc_task_time_logs')
+        .update({
+          duration_seconds: validation.durationSeconds,
+          ended_at: recalculatedEndedAt,
+          note: validation.note,
+        })
+        .eq('id', session.id)
+        .eq('owner_user_id', profile.id)
+        .select('id, task_id, duration_seconds, ended_at, note')
+        .single();
+      if (updErr) throw updErr;
+
+      setEditingSessionId(null);
+      setEditingSessionSource(null);
+      setEditSessionError('');
+
+      // DB trigger recalculates public.qc_tasks.total_time_seconds automatically
+      await refreshTimeState(detailTaskId && targetTaskId === detailTaskId ? detailTaskId : null);
+      setActionNotice(`Updated time entry to ${formatDurationHM(validation.durationSeconds)}.`);
+    } catch (err) {
+      setEditSessionError(
+        getFriendlyErrorMessage(err, "Couldn't update this time entry. Please try again.")
+      );
+    } finally {
+      setSavingSessionEdit(false);
+      sessionEditLockRef.current = false;
+    }
+  }
+
+  function renderInlineSessionEditor(session, compact = false) {
+    return (
+      <div
+        role="group"
+        aria-label="Edit time entry"
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            cancelEditSession();
+          } else if (e.key === 'Enter') {
+            e.preventDefault();
+            e.stopPropagation();
+            handleSaveEditSession(session);
+          }
+        }}
+        className={`w-full rounded-lg border border-primary/60 bg-primary-tint/50 ${
+          compact ? 'p-2' : 'p-2.5'
+        } flex flex-col gap-2`}
+      >
+        <div className="flex flex-wrap items-end gap-2">
+          <label className="w-16 flex flex-col gap-0.5">
+            <span className="text-[10px] font-semibold text-on-surface-variant">Hours</span>
+            <input
+              type="number"
+              min="0"
+              max="24"
+              step="1"
+              autoFocus
+              disabled={savingSessionEdit}
+              value={editSessionHours}
+              onChange={(e) => {
+                setEditSessionHours(e.target.value);
+                if (editSessionError) setEditSessionError('');
+              }}
+              className="w-full px-2 py-1 rounded bg-surface-container text-on-surface border border-outline-strong focus:border-primary-hover focus:outline-none font-mono text-xs tabular-nums"
+            />
+          </label>
+          <label className="w-16 flex flex-col gap-0.5">
+            <span className="text-[10px] font-semibold text-on-surface-variant">Minutes</span>
+            <input
+              type="number"
+              min="0"
+              max="59"
+              step="1"
+              disabled={savingSessionEdit}
+              value={editSessionMinutes}
+              onChange={(e) => {
+                setEditSessionMinutes(e.target.value);
+                if (editSessionError) setEditSessionError('');
+              }}
+              className="w-full px-2 py-1 rounded bg-surface-container text-on-surface border border-outline-strong focus:border-primary-hover focus:outline-none font-mono text-xs tabular-nums"
+            />
+          </label>
+          <label className="flex-1 min-w-[140px] flex flex-col gap-0.5">
+            <span className="text-[10px] font-semibold text-on-surface-variant flex items-center justify-between gap-1">
+              <span>Note</span>
+              <span className="font-mono text-[10px] text-muted tabular-nums">
+                {editSessionNote.length}/{MAX_NOTE_LENGTH}
+              </span>
+            </span>
+            <input
+              type="text"
+              maxLength={MAX_NOTE_LENGTH}
+              disabled={savingSessionEdit}
+              value={editSessionNote}
+              onChange={(e) => {
+                setEditSessionNote(e.target.value);
+                if (editSessionError) setEditSessionError('');
+              }}
+              placeholder="Optional note..."
+              className="w-full px-2.5 py-1 rounded bg-surface-container text-on-surface border border-outline-strong focus:border-primary-hover focus:outline-none text-xs"
+            />
+          </label>
+          <div className="inline-flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={savingSessionEdit}
+              onClick={() => handleSaveEditSession(session)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-primary hover:bg-primary-hover text-on-primary text-[11px] font-semibold disabled:opacity-50 cursor-pointer"
+            >
+              <Check className="w-3 h-3" aria-hidden="true" />
+              <span>{savingSessionEdit ? 'Saving…' : 'Save'}</span>
+            </button>
+            <button
+              type="button"
+              disabled={savingSessionEdit}
+              onClick={cancelEditSession}
+              className="px-2.5 py-1 rounded bg-surface-container border border-outline-strong hover:bg-surface-variant text-on-surface-variant text-[11px] font-medium disabled:opacity-50 cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+
+        {editSessionError && (
+          <p className="text-[11px] text-error bg-error-tint border border-error/20 rounded px-2 py-1">
+            {editSessionError}
+          </p>
+        )}
+      </div>
+    );
+  }
+
   async function handleDeleteTimeLog(entry) {
-    if (!canManage || !entry?.id || !detailTask?.id || deletingTimeLogId) return;
+    if (!canManage || !profile?.id || !entry?.id || deletingTimeLogId) return;
     setDeletingTimeLogId(entry.id);
     setTimeEntryError('');
+    setActionError('');
 
     try {
       const { error: delErr } = await supabase
         .from('qc_task_time_logs')
         .delete()
-        .eq('id', entry.id);
+        .eq('id', entry.id)
+        .eq('owner_user_id', profile.id);
       if (delErr) throw delErr;
 
       if (activeTimer?.id === entry.id) {
         setActiveTimer(null);
+        clearPausedTimerState();
+      }
+      if (editingSessionId === entry.id) {
+        setEditingSessionId(null);
+        setEditingSessionSource(null);
+        setEditSessionError('');
       }
 
-      await recalculateTaskTotalSeconds(detailTask.id);
-      await loadTaskTimeLogs(detailTask.id);
+      const targetTaskId = entry.task_id || entry.taskId || detailTaskId;
+      // Server-side trigger recalculates public.qc_tasks.total_time_seconds automatically
+      await refreshTimeState(detailTaskId && targetTaskId === detailTaskId ? detailTaskId : null);
       setActionNotice('Removed time entry.');
     } catch (err) {
-      setTimeEntryError(
-        getFriendlyErrorMessage(err, "Couldn't remove this time entry. Please try again.")
+      const msg = getFriendlyErrorMessage(
+        err,
+        "Couldn't remove this time entry. Please try again."
       );
+      if (detailTaskId) setTimeEntryError(msg);
+      else setActionError(msg);
     } finally {
       setDeletingTimeLogId(null);
     }
@@ -1027,9 +1528,12 @@ export default function TasksDraftsPage() {
 
     try {
       if (nextStatus === 'Done') {
-        // Auto-stop running timer on this task before completing
+        // Auto-stop running timer (or clear paused timer) on this task before completing
         if (activeTimer && activeTimer.task_id === task.id) {
-          await stopRunningTimer(activeTimer, { silent: true });
+          await closeRunningTimerRow(activeTimer);
+          clearPausedTimerState();
+        } else if (pausedTimer && pausedTimer.taskId === task.id) {
+          clearPausedTimerState();
         }
 
         const { data: completedTask, error } = await supabase.rpc('complete_qc_task', {
@@ -1138,6 +1642,9 @@ export default function TasksDraftsPage() {
     setManualHours('0');
     setManualMinutes('30');
     setManualNote('');
+    setEditingSessionId(null);
+    setEditingSessionSource(null);
+    setEditSessionError('');
     setDetailForm({
       title: task.title || '',
       projectId: task.project_id || '',
@@ -1155,6 +1662,9 @@ export default function TasksDraftsPage() {
     setDetailError('');
     setDetailTimeLogs([]);
     setTimeEntryError('');
+    setEditingSessionId(null);
+    setEditingSessionSource(null);
+    setEditSessionError('');
   }
 
   const detailTask = useMemo(
@@ -1201,7 +1711,10 @@ export default function TasksDraftsPage() {
       let notice = 'Saved task changes.';
       if (statusChanged && nextStatus === 'Done') {
         if (activeTimer && activeTimer.task_id === detailTask.id) {
-          await stopRunningTimer(activeTimer, { silent: true });
+          await closeRunningTimerRow(activeTimer);
+          clearPausedTimerState();
+        } else if (pausedTimer && pausedTimer.taskId === detailTask.id) {
+          clearPausedTimerState();
         }
 
         const { data: completedTask, error: rpcErr } = await supabase.rpc('complete_qc_task', {
@@ -1241,6 +1754,9 @@ export default function TasksDraftsPage() {
 
       if (activeTimer?.task_id === task.id) {
         setActiveTimer(null);
+        clearPausedTimerState();
+      } else if (pausedTimer?.taskId === task.id) {
+        clearPausedTimerState();
       }
       setConfirmDeleteTaskId(null);
       if (detailTaskId === task.id) {
@@ -1248,7 +1764,7 @@ export default function TasksDraftsPage() {
         setDetailForm(null);
       }
       setActionNotice(`Removed task "${task.title}".`);
-      await refetchTasks();
+      await Promise.all([refetchTasks(), refetchTodayLogs(), refetchReportLogs()]);
     } catch (err) {
       setActionError(
         getFriendlyErrorMessage(err, "Couldn't remove this task. Please try again.")
@@ -1262,7 +1778,13 @@ export default function TasksDraftsPage() {
     setRefreshing(true);
     setActionError('');
     try {
-      await Promise.all([refetchDrafts(), refetchTasks(), refetchActiveTimer()]);
+      await Promise.all([
+        refetchDrafts(),
+        refetchTasks(),
+        refetchActiveTimer(),
+        refetchTodayLogs(),
+        refetchReportLogs(),
+      ]);
       setLastReviewedAt(new Date());
       notifyDraftCountChanged();
     } finally {
@@ -1270,51 +1792,126 @@ export default function TasksDraftsPage() {
     }
   }
 
+  const reportData = useMemo(
+    () =>
+      groupTimeLogsForReport({
+        logs: reportTimeLogs || [],
+        tasksById,
+        projectMap,
+        activeTimer,
+        activeElapsedSeconds,
+        startDateKey: reportRange.startDateKey,
+        endDateKey: reportRange.endDateKey,
+      }),
+    [
+      reportTimeLogs,
+      tasksById,
+      projectMap,
+      activeTimer,
+      activeElapsedSeconds,
+      reportRange.startDateKey,
+      reportRange.endDateKey,
+    ]
+  );
+
+  async function handleCopyReportSummary() {
+    setActionError('');
+    const summaryText = buildTimeReportSummaryText(reportData.rows, reportData.totalSeconds);
+    const copied = await copyTextToClipboard(summaryText);
+    if (copied) {
+      setReportCopied(true);
+    } else {
+      setActionError("Couldn't copy the summary automatically. Please select and copy the rows manually.");
+    }
+  }
+
+  function handleToggleReportDetails(rowKey) {
+    setExpandedReportKeys((prev) => ({
+      ...prev,
+      [rowKey]: !prev[rowKey],
+    }));
+  }
+
   const tabs = [
     { key: 'active', label: 'Active Tasks', count: activeTasksCount },
     { key: 'drafts', label: 'Chat Drafts', count: pendingDrafts.length },
     { key: 'done', label: 'Completed Today', count: doneTodayTasks.length },
+    { key: 'report', label: 'Time Report', isReport: true },
   ];
 
   return (
     <div className="flex flex-col gap-4">
-      {/* Clean Single-Line Header */}
-      <header className="flex flex-wrap items-start justify-between gap-4">
-        <div className="min-w-0">
-          <h1 className="font-headline text-2xl font-bold text-on-surface tracking-tight">
-            Tasks &amp; Drafts
-          </h1>
+      {/* Header matching Stitch Design */}
+      <header className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div className="flex-1 min-w-0">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="font-headline text-2xl font-bold text-on-surface tracking-tight">
+              Tasks &amp; Drafts
+            </h1>
+            <button
+              type="button"
+              onClick={() => setActiveTab('report')}
+              title="Jump to Time Report"
+              className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-surface-container border border-outline hover:border-primary text-on-surface transition-colors shadow-[0_1px_2px_rgba(17,24,39,0.04)] cursor-pointer"
+            >
+              <span className="w-2 h-2 rounded-full bg-primary shrink-0" aria-hidden="true" />
+              <span className="font-mono text-xs font-medium text-on-surface-variant tabular-nums">
+                Today: {formatDurationHM(allTodaySeconds)} logged
+              </span>
+            </button>
+          </div>
           <p className="text-sm text-muted mt-1">
-            Triage Google Chat @mentions, track active QC tasks, and auto-log completed work to
-            Daily Logs.
+            Triage Google Chat @mentions, track time on active QC tasks, and auto-log completed
+            work.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {/* Floating Live Timer Pill (Visible only when a timer is actively running) */}
-          {activeTimer && (
-            <div className="inline-flex items-center gap-2 pl-3 pr-2 py-1.5 rounded-full bg-primary-tint border border-primary text-on-surface shadow-[0_1px_2px_rgba(17,24,39,0.06)]">
+          {/* Compact Live Timer Pill (visible while a timer is running or paused) */}
+          {pillTaskId && (
+            <div className="inline-flex items-center gap-1.5 pl-2.5 pr-1 py-1 rounded-full bg-primary-tint border border-primary text-on-surface shadow-[0_1px_2px_rgba(17,24,39,0.05)]">
               <span
-                className="w-2 h-2 rounded-full bg-success animate-pulse shrink-0"
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  isTimerPaused ? 'bg-amber-500' : 'bg-success animate-pulse'
+                }`}
                 aria-hidden="true"
               />
               <button
                 type="button"
-                onClick={() => activeTimerTask && openTaskDetailModal(activeTimerTask)}
-                title={activeTimerTask?.title || 'Active timer task'}
-                className="text-[13px] font-medium text-on-surface max-w-[155px] truncate hover:underline cursor-pointer"
+                onClick={() => pillTask && openTaskDetailModal(pillTask)}
+                title={pillTask?.title || 'Active timer task'}
+                className="text-[11px] font-semibold text-on-surface max-w-[140px] truncate hover:underline cursor-pointer"
               >
-                {activeTimerTask?.title || 'Tracking task…'}
+                Working on: {pillTask?.title || 'Loading task…'}
               </button>
               <span className="font-mono text-xs font-medium text-on-surface tabular-nums px-1.5 py-0.5 rounded bg-surface-container border border-outline">
-                {formatClockHMS(activeElapsedSeconds)}
+                {formatClockHMS(pillDisplaySeconds)}
               </span>
               <button
                 type="button"
                 disabled={timerBusy}
+                onClick={isTimerPaused ? handleResumePausedTimer : handlePauseActiveTimer}
+                title={isTimerPaused ? 'Resume timer' : 'Pause active timer'}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-primary hover:bg-primary-hover text-on-primary text-[11px] font-semibold transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                {isTimerPaused ? (
+                  <>
+                    <Play className="w-3 h-3 fill-current" aria-hidden="true" />
+                    <span>Resume</span>
+                  </>
+                ) : (
+                  <>
+                    <Pause className="w-3 h-3 fill-current" aria-hidden="true" />
+                    <span>Pause</span>
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                disabled={timerBusy}
                 onClick={handleStopActiveTimer}
-                title="Stop active timer"
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-error text-white hover:opacity-90 text-[11px] font-semibold disabled:opacity-50 cursor-pointer transition-opacity"
+                title="Stop and save timer"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-surface-container border border-outline-strong hover:bg-surface-variant text-on-surface text-[11px] font-semibold transition-colors disabled:opacity-50 cursor-pointer"
               >
                 <Square className="w-2.5 h-2.5 fill-current" aria-hidden="true" />
                 <span>Stop</span>
@@ -1328,7 +1925,7 @@ export default function TasksDraftsPage() {
               setNewTaskError('');
               setNewTaskModalOpen(true);
             }}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary hover:bg-primary-hover text-on-primary text-sm font-semibold shadow-[0_1px_2px_rgba(17,24,39,0.06)] cursor-pointer transition-colors"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary hover:bg-primary-hover text-on-primary text-sm font-semibold shadow-[0_1px_2px_rgba(17,24,39,0.06)] cursor-pointer transition-colors whitespace-nowrap"
           >
             <Plus className="w-4 h-4" aria-hidden="true" />
             <span>New Task</span>
@@ -1370,14 +1967,14 @@ export default function TasksDraftsPage() {
         </div>
       )}
 
-      {/* Single Clean 3-Tab Workspace Card */}
+      {/* Focused 4-Tab Workspace Card */}
       <section
         aria-label="Tasks and Drafts Workspace"
         className="bg-surface-container text-on-surface border border-outline rounded-xl shadow-[0_1px_3px_rgba(17,24,39,0.04),0_4px_12px_rgba(17,24,39,0.03)] flex flex-col"
       >
-        {/* Top Tab Bar */}
-        <div className="px-6 pt-3 border-b border-outline flex flex-wrap items-center justify-between gap-3">
-          <div role="tablist" aria-label="Workspace Sections" className="flex items-center gap-6">
+        {/* Top Tab Bar + Last Reviewed Meta */}
+        <div className="px-5 pt-3 border-b border-outline flex flex-wrap items-center justify-between gap-2">
+          <div role="tablist" aria-label="Workspace Sections" className="flex items-center gap-5 overflow-x-auto">
             {tabs.map((tab) => {
               const isSelected = activeTab === tab.key;
               return (
@@ -1387,52 +1984,46 @@ export default function TasksDraftsPage() {
                   aria-selected={isSelected}
                   type="button"
                   onClick={() => setActiveTab(tab.key)}
-                  className={`pb-3 border-b-2 inline-flex items-center gap-2 text-sm transition-colors cursor-pointer whitespace-nowrap ${
+                  className={`pb-3 border-b-2 inline-flex items-center gap-1.5 text-sm transition-colors cursor-pointer whitespace-nowrap ${
                     isSelected
                       ? 'border-primary text-on-surface font-semibold'
                       : 'border-transparent text-on-surface-variant hover:text-on-surface font-medium'
                   }`}
                 >
+                  {tab.isReport && <FileText className="w-4 h-4 shrink-0" aria-hidden="true" />}
                   <span>{tab.label}</span>
-                  <span
-                    className={`px-2 py-0.5 rounded-full text-[11px] font-semibold tabular-nums ${
-                      isSelected
-                        ? 'bg-primary-tint border border-primary/50 text-on-surface'
-                        : 'bg-surface-variant text-on-surface-variant'
-                    }`}
-                  >
-                    {tab.count}
-                  </span>
+                  {typeof tab.count === 'number' && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded-full text-[11px] font-semibold tabular-nums ${
+                        isSelected
+                          ? 'bg-primary-tint border border-primary/50 text-on-surface'
+                          : 'bg-surface-variant text-on-surface-variant'
+                      }`}
+                    >
+                      {tab.count}
+                    </span>
+                  )}
                 </button>
               );
             })}
           </div>
 
-          <div className="pb-2.5 flex flex-wrap items-center gap-3 text-on-surface-variant text-xs">
-            <button
-              type="button"
-              onClick={handleRefreshAll}
-              disabled={refreshing}
-              title="Refresh drafts and tasks"
-              className="inline-flex items-center gap-1.5 text-muted hover:text-on-surface tabular-nums cursor-pointer transition-colors disabled:opacity-60"
-            >
-              {refreshing ? (
-                <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-              ) : (
-                <History className="w-3.5 h-3.5" aria-hidden="true" />
-              )}
-              <span>
-                Last Reviewed{latestReviewedDisplay ? ` at ${latestReviewedDisplay}` : ''}
-              </span>
-            </button>
-            <span className="text-outline-strong" aria-hidden="true">
-              ·
+          <button
+            type="button"
+            onClick={handleRefreshAll}
+            disabled={refreshing}
+            title="Refresh drafts, tasks, and time logs"
+            className="pb-3 inline-flex items-center gap-1.5 text-xs text-muted hover:text-on-surface tabular-nums whitespace-nowrap cursor-pointer transition-colors disabled:opacity-60"
+          >
+            {refreshing ? (
+              <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <History className="w-3.5 h-3.5" aria-hidden="true" />
+            )}
+            <span>
+              Last Reviewed{latestReviewedDisplay ? ` at ${latestReviewedDisplay}` : ''}
             </span>
-            <span className="inline-flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 text-success shrink-0" aria-hidden="true" />
-              <span>Done tasks auto-log to Daily Logs</span>
-            </span>
-          </div>
+          </button>
         </div>
 
         {/* ============================================================
@@ -1607,7 +2198,7 @@ export default function TasksDraftsPage() {
                                   isDragging ? 'opacity-50 scale-[0.98]' : ''
                                 } ${
                                   isRunning
-                                    ? 'border-2 border-primary ring-2 ring-primary/25'
+                                    ? 'border-2 border-primary ring-2 ring-primary/30'
                                     : 'border border-outline hover:border-outline-strong'
                                 }`}
                               >
@@ -1672,16 +2263,16 @@ export default function TasksDraftsPage() {
                                       type="button"
                                       disabled={timerBusy || isBusy}
                                       onClick={() => handleToggleTimer(task)}
-                                      title={isRunning ? 'Stop timer' : 'Start timer'}
-                                      aria-label={isRunning ? 'Stop timer' : 'Start timer'}
+                                      title={isRunning ? 'Pause timer' : 'Start timer'}
+                                      aria-label={isRunning ? 'Pause timer' : 'Start timer'}
                                       className={`w-6 h-6 rounded-full flex items-center justify-center shrink-0 transition-colors cursor-pointer disabled:opacity-50 ${
                                         isRunning
-                                          ? 'bg-error text-white hover:opacity-90'
+                                          ? 'bg-primary text-on-primary shadow-[0_1px_2px_rgba(17,24,39,0.10)]'
                                           : 'bg-surface-variant hover:bg-primary text-on-surface'
                                       }`}
                                     >
                                       {isRunning ? (
-                                        <Square className="w-2.5 h-2.5 fill-current" aria-hidden="true" />
+                                        <Pause className="w-3 h-3 fill-current" aria-hidden="true" />
                                       ) : (
                                         <Play className="w-3 h-3 fill-current ml-0.5" aria-hidden="true" />
                                       )}
@@ -1854,34 +2445,33 @@ export default function TasksDraftsPage() {
                             </td>
 
                             <td className="py-3 px-4 whitespace-nowrap">
-                              <div className="inline-flex items-center gap-2">
+                              <div className="inline-flex items-center gap-2.5">
                                 <button
                                   type="button"
                                   disabled={timerBusy || isBusy}
                                   onClick={() => handleToggleTimer(task)}
-                                  title={isRunning ? 'Stop timer' : 'Start timer'}
-                                  aria-label={isRunning ? 'Stop timer' : 'Start timer'}
+                                  title={isRunning ? 'Pause timer' : 'Start timer'}
+                                  aria-label={isRunning ? 'Pause timer' : 'Start timer'}
                                   className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 transition-colors cursor-pointer disabled:opacity-50 ${
                                     isRunning
-                                      ? 'bg-error text-white hover:opacity-90'
+                                      ? 'bg-primary text-on-primary shadow-[0_1px_2px_rgba(17,24,39,0.10)]'
                                       : 'bg-surface-variant hover:bg-primary text-on-surface'
                                   }`}
                                 >
                                   {isRunning ? (
-                                    <Square className="w-3 h-3 fill-current" aria-hidden="true" />
+                                    <Pause className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
                                   ) : (
                                     <Play className="w-3.5 h-3.5 fill-current ml-0.5" aria-hidden="true" />
                                   )}
                                 </button>
-                                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-surface-container border border-outline font-mono text-xs font-medium tabular-nums text-on-surface">
-                                  {isRunning && (
-                                    <span
-                                      className="w-1.5 h-1.5 rounded-full bg-success animate-pulse shrink-0"
-                                      aria-hidden="true"
-                                    />
-                                  )}
-                                  {formatDurationHM(getTaskDisplaySeconds(task))}
-                                </span>
+                                <div className="flex flex-col leading-tight">
+                                  <span className="font-mono text-xs font-bold text-on-surface tabular-nums">
+                                    {formatDurationHM(getTaskTodaySeconds(task))} today
+                                  </span>
+                                  <span className="font-mono text-[11px] text-muted tabular-nums">
+                                    {formatDurationHM(getTaskDisplaySeconds(task))} total
+                                  </span>
+                                </div>
                               </div>
                             </td>
 
@@ -2219,6 +2809,299 @@ export default function TasksDraftsPage() {
             )}
           </div>
         )}
+        {/* ============================================================
+            TAB PANEL 4: TIME REPORT (Weekly Payroll Portal Updates)
+           ============================================================ */}
+        {activeTab === 'report' && (
+          <div className="p-6 flex flex-col gap-4">
+            {/* Top Control Row */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <div
+                  role="group"
+                  aria-label="Date range filter"
+                  className="inline-flex items-center p-1 rounded-lg bg-surface-variant border border-outline"
+                >
+                  {[
+                    { key: 'today', label: 'Today' },
+                    { key: 'yesterday', label: 'Yesterday' },
+                    { key: 'week', label: 'This Week' },
+                  ].map((item) => {
+                    const isActive = reportRangeType === item.key;
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        aria-pressed={isActive}
+                        onClick={() => setReportRangeType(item.key)}
+                        className={`px-3 py-1 rounded-md text-xs transition-colors cursor-pointer whitespace-nowrap ${
+                          isActive
+                            ? 'bg-primary text-on-primary font-semibold shadow-[0_1px_2px_rgba(17,24,39,0.08)]'
+                            : 'text-on-surface-variant hover:text-on-surface font-medium'
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <input
+                  type="date"
+                  aria-label="Custom report date"
+                  value={reportCustomDate}
+                  onChange={(e) => {
+                    const nextDate = e.target.value;
+                    setReportCustomDate(nextDate);
+                    if (nextDate) setReportRangeType('custom');
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-surface-container border border-outline-strong text-on-surface font-mono text-xs focus:border-primary-hover focus:ring-2 focus:ring-primary/30 focus:outline-none"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={reportData.rows.length === 0}
+                  onClick={handleCopyReportSummary}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-surface-container border border-outline-strong hover:bg-surface-variant text-on-surface text-xs font-semibold transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  {reportCopied ? (
+                    <>
+                      <Check className="w-4 h-4 text-success" aria-hidden="true" />
+                      <span>Copied!</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-4 h-4" aria-hidden="true" />
+                      <span>Copy Summary</span>
+                    </>
+                  )}
+                </button>
+
+                <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-primary-tint border border-primary/50 text-on-surface">
+                  <span className="text-[11px] font-semibold text-on-surface-variant uppercase tracking-wider">
+                    Total:
+                  </span>
+                  <span className="font-mono text-xs font-bold text-on-surface tabular-nums">
+                    {formatDurationHM(reportData.totalSeconds)}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {reportError && (
+              <div className="rounded-xl bg-error-tint border border-error/20 px-4 py-3 text-sm text-error">
+                {reportError}
+              </div>
+            )}
+
+            {/* Summary Table (Grouped by Day -> Task) */}
+            {reportLoading && reportData.rows.length === 0 ? (
+              <TableSkeleton rows={4} label="Loading time report…" />
+            ) : reportData.rows.length === 0 ? (
+              <div className="py-12 px-6 border border-outline rounded-xl bg-surface text-center flex flex-col items-center gap-2">
+                <Clock className="w-7 h-7 text-muted" aria-hidden="true" />
+                <h3 className="font-headline text-base font-semibold text-on-surface">
+                  No time logged for this period
+                </h3>
+                <p className="text-[13px] text-muted max-w-md">
+                  Start a timer on an active task or add manual time in Task Details to see entries
+                  here.
+                </p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto border border-outline rounded-xl">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="bg-surface-container-low border-b border-outline">
+                      <th className="py-2.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-on-surface whitespace-nowrap">
+                        Date
+                      </th>
+                      <th className="py-2.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-on-surface">
+                        Task
+                      </th>
+                      <th className="py-2.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-on-surface whitespace-nowrap">
+                        Project
+                      </th>
+                      <th className="py-2.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-on-surface whitespace-nowrap">
+                        Sessions
+                      </th>
+                      <th className="py-2.5 px-3 text-[11px] font-semibold uppercase tracking-wider text-on-surface whitespace-nowrap text-right">
+                        Time Logged
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-outline bg-surface-container">
+                    {reportData.rows.map((entry) => {
+                      const isExpanded = Boolean(expandedReportKeys[entry.key]);
+                      return (
+                        <Fragment key={entry.key}>
+                          <tr className="hover:bg-surface/70 transition-colors">
+                            <td className="py-3 px-4 font-mono text-xs text-on-surface-variant tabular-nums whitespace-nowrap align-middle">
+                              {entry.dateLabel}
+                            </td>
+                            <td className="py-3 px-4 align-middle min-w-[240px]">
+                              <p className="text-sm font-semibold text-on-surface break-words">
+                                {entry.title}
+                              </p>
+                            </td>
+                            <td className="py-3 px-4 whitespace-nowrap align-middle">
+                              <span className="px-2 py-0.5 rounded bg-surface-variant text-on-surface-variant font-mono text-xs">
+                                {entry.projectName}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 whitespace-nowrap align-middle">
+                              <button
+                                type="button"
+                                aria-expanded={isExpanded}
+                                onClick={() => handleToggleReportDetails(entry.key)}
+                                title={isExpanded ? 'Hide session details' : 'Show session details'}
+                                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer transition-colors border ${
+                                  isExpanded
+                                    ? 'bg-primary-tint border-primary/50 text-on-surface'
+                                    : 'bg-surface-variant border-outline hover:bg-outline text-on-surface-variant'
+                                }`}
+                              >
+                                <span className="tabular-nums">{entry.sessionSummary}</span>
+                                {isExpanded ? (
+                                  <ChevronUp className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                ) : (
+                                  <ChevronDown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                )}
+                              </button>
+                            </td>
+                            <td className="py-3 px-4 font-mono text-xs font-bold text-on-surface tabular-nums text-right whitespace-nowrap align-middle">
+                              {formatDurationHM(entry.totalSeconds)}
+                            </td>
+                          </tr>
+
+                          {isExpanded && (
+                            <tr className="bg-surface">
+                              <td
+                                colSpan={5}
+                                className="px-6 py-3 bg-[#FAF9F0] border-l-2 border-primary"
+                              >
+                                <div className="flex flex-col">
+                                  {entry.sessions.map((s) => {
+                                    const isEditingThis =
+                                      editingSessionId === s.id &&
+                                      editingSessionSource === 'report';
+                                    const sessionWithTask = { ...s, taskId: entry.taskId };
+
+                                    if (isEditingThis) {
+                                      return (
+                                        <div
+                                          key={s.id}
+                                          className="py-2 border-b border-outline last:border-b-0"
+                                        >
+                                          {renderInlineSessionEditor(sessionWithTask, false)}
+                                        </div>
+                                      );
+                                    }
+
+                                    return (
+                                      <div
+                                        key={s.id}
+                                        className="flex items-center justify-between gap-4 py-2 border-b border-outline last:border-b-0"
+                                      >
+                                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                                          <span className="font-mono text-xs text-muted tabular-nums min-w-[148px] shrink-0 whitespace-nowrap">
+                                            {s.timeRange || formatSessionTimestamp(s.startedAt)}
+                                          </span>
+                                          <span
+                                            className={`px-2 py-0.5 rounded text-[10px] font-semibold text-center min-w-[58px] shrink-0 ${
+                                              s.entryType === 'timer'
+                                                ? 'bg-primary-tint border border-primary/40 text-on-surface'
+                                                : 'bg-surface-variant text-on-surface-variant border border-outline'
+                                            }`}
+                                          >
+                                            {s.entryType === 'timer' ? 'Timer' : 'Manual'}
+                                          </span>
+                                          {s.isRunning && (
+                                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-success/10 text-[10px] font-semibold text-success shrink-0">
+                                              <span
+                                                className="w-1.5 h-1.5 rounded-full bg-success animate-pulse"
+                                                aria-hidden="true"
+                                              />
+                                              Live
+                                            </span>
+                                          )}
+                                          {s.note && (
+                                            <span
+                                              className="text-xs text-on-surface-variant truncate"
+                                              title={s.note}
+                                            >
+                                              {s.note}
+                                            </span>
+                                          )}
+                                        </div>
+
+                                        <div className="flex items-center gap-3 shrink-0">
+                                          <span className="font-mono text-xs font-bold text-on-surface tabular-nums min-w-[60px] text-right">
+                                            {s.isRunning
+                                              ? formatClockHMS(s.durationSeconds)
+                                              : formatDurationHM(s.durationSeconds)}
+                                          </span>
+                                          <div className="inline-flex items-center gap-1">
+                                            {s.isRunning ? (
+                                              <span
+                                                className="inline-flex items-center gap-1 text-[10px] text-muted"
+                                                title="Stop the timer first to edit this entry"
+                                              >
+                                                <button
+                                                  type="button"
+                                                  disabled
+                                                  aria-label="Stop timer first to edit"
+                                                  className="p-1.5 rounded-lg text-muted/50 cursor-not-allowed"
+                                                >
+                                                  <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                                                </button>
+                                                <span className="hidden sm:inline pr-1">
+                                                  Stop to edit
+                                                </span>
+                                              </span>
+                                            ) : (
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  openEditSession(sessionWithTask, 'report')
+                                                }
+                                                title="Edit time entry"
+                                                aria-label="Edit time entry"
+                                                className="p-1.5 rounded-lg text-on-surface-variant hover:text-on-surface hover:bg-surface-container border border-transparent hover:border-outline transition-colors cursor-pointer"
+                                              >
+                                                <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                                              </button>
+                                            )}
+                                            <button
+                                              type="button"
+                                              disabled={deletingTimeLogId === s.id}
+                                              onClick={() => handleDeleteTimeLog(sessionWithTask)}
+                                              title="Remove time entry"
+                                              aria-label="Remove time entry"
+                                              className="p-1.5 rounded-lg text-on-surface-variant hover:text-error hover:bg-error-tint border border-transparent hover:border-error/20 transition-colors disabled:opacity-50 cursor-pointer"
+                                            >
+                                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                                            </button>
+                                          </div>
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </Fragment>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
       </section>
 
       {/* ============================================================
@@ -2531,25 +3414,29 @@ export default function TasksDraftsPage() {
                     onClick={() => handleToggleTimer(detailTask)}
                     className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold disabled:opacity-50 cursor-pointer transition-colors ${
                       activeTimer?.task_id === detailTask.id
-                        ? 'bg-error text-white hover:opacity-90'
+                        ? 'bg-primary text-on-primary ring-2 ring-primary/40 hover:bg-primary-hover'
                         : 'bg-primary hover:bg-primary-hover text-on-primary'
                     }`}
                   >
                     {activeTimer?.task_id === detailTask.id ? (
                       <>
-                        <Square className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
-                        <span>Stop Timer</span>
+                        <Pause className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                        <span>Pause Timer</span>
                       </>
                     ) : (
                       <>
                         <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
-                        <span>Start Timer</span>
+                        <span>
+                          {!activeTimer && pausedTimer?.taskId === detailTask.id
+                            ? 'Resume Timer'
+                            : 'Start Timer'}
+                        </span>
                       </>
                     )}
                   </button>
                 </div>
 
-                {/* Manual Time Entry */}
+                {/* Manual Time Entry (strictly validated) */}
                 <div className="flex flex-wrap items-end gap-2">
                   <label className="w-20 flex flex-col gap-1">
                     <span className="text-[11px] font-semibold text-on-surface-variant">Hours</span>
@@ -2557,9 +3444,13 @@ export default function TasksDraftsPage() {
                       type="number"
                       min="0"
                       max="24"
-                      disabled={savingManualTime}
+                      step="1"
+                      disabled={isSubmittingTime}
                       value={manualHours}
-                      onChange={(e) => setManualHours(e.target.value)}
+                      onChange={(e) => {
+                        setManualHours(e.target.value);
+                        if (timeEntryError) setTimeEntryError('');
+                      }}
                       className="w-full px-2.5 py-1.5 rounded-lg bg-surface-container text-on-surface border border-outline-strong focus:border-primary-hover focus:outline-none font-mono text-xs tabular-nums"
                     />
                   </label>
@@ -2571,33 +3462,44 @@ export default function TasksDraftsPage() {
                       type="number"
                       min="0"
                       max="59"
-                      disabled={savingManualTime}
+                      step="1"
+                      disabled={isSubmittingTime}
                       value={manualMinutes}
-                      onChange={(e) => setManualMinutes(e.target.value)}
+                      onChange={(e) => {
+                        setManualMinutes(e.target.value);
+                        if (timeEntryError) setTimeEntryError('');
+                      }}
                       className="w-full px-2.5 py-1.5 rounded-lg bg-surface-container text-on-surface border border-outline-strong focus:border-primary-hover focus:outline-none font-mono text-xs tabular-nums"
                     />
                   </label>
                   <label className="flex-1 min-w-[150px] flex flex-col gap-1">
-                    <span className="text-[11px] font-semibold text-on-surface-variant">
-                      Note (optional)
+                    <span className="text-[11px] font-semibold text-on-surface-variant flex items-center justify-between gap-2">
+                      <span>Note (optional)</span>
+                      <span className="font-mono text-[10px] text-muted tabular-nums">
+                        {manualNote.length}/{MAX_NOTE_LENGTH}
+                      </span>
                     </span>
                     <input
                       type="text"
-                      disabled={savingManualTime}
+                      maxLength={MAX_NOTE_LENGTH}
+                      disabled={isSubmittingTime}
                       value={manualNote}
-                      onChange={(e) => setManualNote(e.target.value)}
+                      onChange={(e) => {
+                        setManualNote(e.target.value);
+                        if (timeEntryError) setTimeEntryError('');
+                      }}
                       placeholder="e.g. Verified staging build"
                       className="w-full px-3 py-1.5 rounded-lg bg-surface-container text-on-surface border border-outline-strong focus:border-primary-hover focus:outline-none text-xs"
                     />
                   </label>
                   <button
                     type="button"
-                    disabled={savingManualTime}
+                    disabled={isSubmittingTime}
                     onClick={handleAddManualTime}
                     className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-surface-container border border-outline-strong hover:bg-surface-variant text-on-surface text-xs font-semibold shrink-0 disabled:opacity-50 cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>{savingManualTime ? 'Adding…' : 'Add Time'}</span>
+                    <span>{isSubmittingTime ? 'Adding…' : 'Add Time'}</span>
                   </button>
                 </div>
 
@@ -2622,6 +3524,17 @@ export default function TasksDraftsPage() {
                     ) : (
                       detailTimeLogs.map((entry) => {
                         const isEntryRunning = entry.ended_at === null;
+                        const isEditingThis =
+                          editingSessionId === entry.id && editingSessionSource === 'modal';
+
+                        if (isEditingThis) {
+                          return (
+                            <div key={entry.id} className="p-2">
+                              {renderInlineSessionEditor(entry, true)}
+                            </div>
+                          );
+                        }
+
                         return (
                           <div
                             key={entry.id}
@@ -2647,7 +3560,7 @@ export default function TasksDraftsPage() {
                               )}
                             </div>
 
-                            <div className="flex items-center gap-2 shrink-0">
+                            <div className="flex items-center gap-1.5 shrink-0">
                               {isEntryRunning ? (
                                 <span className="inline-flex items-center gap-1 font-mono text-xs font-semibold text-success tabular-nums">
                                   <span
@@ -2660,6 +3573,32 @@ export default function TasksDraftsPage() {
                                 <span className="font-mono text-xs font-medium text-on-surface tabular-nums">
                                   {formatDurationHM(entry.duration_seconds)}
                                 </span>
+                              )}
+                              {isEntryRunning ? (
+                                <span
+                                  className="inline-flex items-center gap-1 text-[10px] text-muted"
+                                  title="Stop the timer first to edit this entry"
+                                >
+                                  <button
+                                    type="button"
+                                    disabled
+                                    aria-label="Stop timer first to edit"
+                                    className="p-1 rounded text-muted/50 cursor-not-allowed"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                                  </button>
+                                  <span className="hidden sm:inline">Stop to edit</span>
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => openEditSession(entry, 'modal')}
+                                  title="Edit time entry"
+                                  aria-label="Edit time entry"
+                                  className="p-1 rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-variant cursor-pointer"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                                </button>
                               )}
                               <button
                                 type="button"
